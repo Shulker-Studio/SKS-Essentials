@@ -1,32 +1,32 @@
-#include "mod/MyMod.h"
+#include "mod/SksEssentials.h"
 
 #include "ll/api/mod/RegisterHelper.h"
 
-namespace my_mod {
+namespace sks::essentials {
 
-MyMod& MyMod::getInstance() {
-    static MyMod instance;
+SksEssentials& SksEssentials::getInstance() {
+    static SksEssentials instance;
     return instance;
 }
 
-bool MyMod::load() {
+bool SksEssentials::load() {
     getSelf().getLogger().debug("Loading...");
     // Code for loading the mod goes here.
     return true;
 }
 
-bool MyMod::enable() {
+bool SksEssentials::enable() {
     getSelf().getLogger().debug("Enabling...");
     // Code for enabling the mod goes here.
     return true;
 }
 
-bool MyMod::disable() {
+bool SksEssentials::disable() {
     getSelf().getLogger().debug("Disabling...");
     // Code for disabling the mod goes here.
     return true;
 }
 
-} // namespace my_mod
+} // namespace sks::essentials
 
-LL_REGISTER_MOD(my_mod::MyMod, my_mod::MyMod::getInstance());
+LL_REGISTER_MOD(sks::essentials::SksEssentials, sks::essentials::SksEssentials::getInstance());
