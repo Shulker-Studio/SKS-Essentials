@@ -1,33 +1,56 @@
 #pragma once
 
+#include "bridge/RankBridge.h"
+#include "config/EssentialsConfig.h"
+
+#include "ll/api/event/ListenerBase.h"
 #include "ll/api/mod/NativeMod.h"
+
+#include <memory>
 
 namespace sks::essentials {
 
-class SksEssentials {
+class EssentialsRepository;
+class HomeService;
+class TeleportEngine;
+class WarpService;
 
+class SksEssentials {
 public:
     static SksEssentials& getInstance();
 
-    SksEssentials() : mSelf(*ll::mod::NativeMod::current()) {}
+    SksEssentials();
+    ~SksEssentials();
 
-    [[nodiscard]] ll::mod::NativeMod& getSelf() const { return mSelf; }
+    SksEssentials(SksEssentials const&)            = delete;
+    SksEssentials(SksEssentials&&)                 = delete;
+    SksEssentials& operator=(SksEssentials const&) = delete;
+    SksEssentials& operator=(SksEssentials&&)      = delete;
 
-    /// @return True if the mod is loaded successfully.
+    [[nodiscard]] ll::mod::NativeMod&            getSelf() const { return mSelf; }
+    [[nodiscard]] EssentialsConfigManager const& config() const { return mConfig; }
+    [[nodiscard]] RankBridge const&              rankBridge() const { return mRankBridge; }
+
+    [[nodiscard]] std::shared_ptr<EssentialsRepository> repository() const { return mRepository; }
+    [[nodiscard]] std::shared_ptr<TeleportEngine>       teleportEngine() const { return mTeleportEngine; }
+    [[nodiscard]] std::shared_ptr<HomeService>          homeService() const { return mHomeService; }
+    [[nodiscard]] std::shared_ptr<WarpService>          warpService() const { return mWarpService; }
+
     bool load();
-
-    /// @return True if the mod is enabled successfully.
     bool enable();
-
-    /// @return True if the mod is disabled successfully.
     bool disable();
 
-    // TODO: Implement this method if you need to unload the mod.
-    // /// @return True if the mod is unloaded successfully.
-    // bool unload();
-
 private:
-    ll::mod::NativeMod& mSelf;
+    void registerHubEntry();
+
+    ll::mod::NativeMod&                   mSelf;
+    EssentialsConfigManager               mConfig;
+    RankBridge                            mRankBridge;
+    std::shared_ptr<EssentialsRepository> mRepository;
+    std::shared_ptr<TeleportEngine>       mTeleportEngine;
+    std::shared_ptr<HomeService>          mHomeService;
+    std::shared_ptr<WarpService>          mWarpService;
+    ll::event::ListenerPtr                mCoreReloadListener;
 };
 
 } // namespace sks::essentials

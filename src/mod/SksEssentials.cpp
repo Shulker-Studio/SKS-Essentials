@@ -1,29 +1,138 @@
 #include "mod/SksEssentials.h"
 
+#include "command/EssentialsCommands.h"
+#include "event/PreTeleportEventEmitter.h"
+#include "home/HomeService.h"
+#include "sks/core/Core.h"
+#include "sks/core/CoreReloadEvent.h"
+#include "sks/core/DbService.h"
+#include "sks/core/Types.h"
+#include "sks/core/UiHubService.h"
+#include "storage/EssentialsRepository.h"
+#include "teleport/TeleportEngine.h"
+#include "ui/EssentialsForms.h"
+#include "warp/WarpService.h"
+
+#include "ll/api/event/EventBus.h"
 #include "ll/api/mod/RegisterHelper.h"
 
+#include "mc/world/actor/player/Player.h"
+
+#include <string>
+#include <string_view>
+
 namespace sks::essentials {
+
+namespace {
+
+constexpr std::string_view kModName   = "SKS-Essentials";
+constexpr std::string_view kHubItemId = "essentials.main";
+
+} // namespace
 
 SksEssentials& SksEssentials::getInstance() {
     static SksEssentials instance;
     return instance;
 }
 
+SksEssentials::SksEssentials() : mSelf(*ll::mod::NativeMod::current()), mRankBridge(mConfig) {}
+
+SksEssentials::~SksEssentials() = default;
+
+void SksEssentials::registerHubEntry() {
+    sks::core::HubEntry entry{};
+    entry.ownerMod = std::string{kModName};
+    entry.id       = std::string{kHubItemId};
+    entry.labelKey = mConfig.translate("essentials.hub.entry");
+    entry.order    = 30;
+    entry.onClick  = [](std::string_view playerXuid) {
+        auto* player = TeleportEngine::findOnlinePlayer(playerXuid);
+        if (player != nullptr && !player->isSimulated()) {
+            openEssentialsMainMenu(*player);
+        }
+    };
+    static_cast<void>(sks::core::uiHub().registerEntry(std::move(entry)));
+}
+
 bool SksEssentials::load() {
-    getSelf().getLogger().debug("Loading...");
-    // Code for loading the mod goes here.
+    auto& logger = getSelf().getLogger();
+    logger.debug("Loading...");
+
+    auto const configPath = getSelf().getConfigDir() / "config.json";
+    if (!mConfig.load(configPath, logger)) {
+        logger.error("Failed to initialize SKS-Essentials configuration.");
+        return false;
+    }
+
+    static_cast<void>(mConfig.loadLang(getSelf().getLangDir(), logger));
+    registerPreTeleportEventEmitter();
     return true;
 }
 
 bool SksEssentials::enable() {
-    getSelf().getLogger().debug("Enabling...");
-    // Code for enabling the mod goes here.
+    auto& logger = getSelf().getLogger();
+    logger.debug("Enabling...");
+
+    mRepository = std::make_shared<EssentialsRepository>();
+    if (auto res = mRepository->initialize(); !res) {
+        logger.error("Failed to initialize EssentialsRepository: {}", res.error().message());
+        mRepository.reset();
+        return false;
+    }
+
+    mTeleportEngine = std::make_shared<TeleportEngine>(mConfig);
+    mTeleportEngine->start();
+
+    mHomeService = std::make_shared<HomeService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
+    mWarpService = std::make_shared<WarpService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
+
+    auto& bus           = ll::event::EventBus::getInstance();
+    mCoreReloadListener = bus.emplaceListener<sks::core::CoreReloadEvent>(
+        [this, &logger](sks::core::CoreReloadEvent&) {
+            auto const configPath = getSelf().getConfigDir() / "config.json";
+            static_cast<void>(mConfig.reload(configPath, logger));
+            static_cast<void>(mConfig.loadLang(getSelf().getLangDir(), logger));
+            registerHubEntry();
+            logger.info("Reloaded SKS-Essentials configuration and language files.");
+        }
+    );
+
+    mRankBridge.subscribe();
+    if (!RankBridge::isApiHeaderAvailable()) {
+        logger.info("sks-ranks-api header not present; running with EssentialsConfig and OP fallback.");
+    }
+
+    registerHubEntry();
+    registerEssentialsCommands();
     return true;
 }
 
 bool SksEssentials::disable() {
     getSelf().getLogger().debug("Disabling...");
-    // Code for disabling the mod goes here.
+
+    if (mTeleportEngine) {
+        mTeleportEngine->shutdown();
+    }
+
+    if (mCoreReloadListener) {
+        try {
+            ll::event::EventBus::getInstance().removeListener(mCoreReloadListener);
+        } catch (...) {}
+        mCoreReloadListener.reset();
+    }
+
+    mRankBridge.unsubscribe();
+    sks::core::uiHub().unregisterByOwner(kModName);
+    sks::core::db().cancelByOwner(kModName);
+
+    mWarpService.reset();
+    mHomeService.reset();
+    mTeleportEngine.reset();
+    if (mRepository) {
+        mRepository->clear();
+        mRepository.reset();
+    }
+
     return true;
 }
 
