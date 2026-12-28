@@ -10,6 +10,7 @@
 #include "sks/core/UiHubService.h"
 #include "sks/ui/FormHelper.hpp"
 #include "teleport/TeleportEngine.h"
+#include "utility/UtilityCommands.h"
 #include "warp/WarpService.h"
 
 #include "ll/api/form/CustomForm.h"
@@ -133,6 +134,32 @@ void openSetWarpForm(Player& player) {
     });
 }
 
+void openNickForm(Player& player) {
+    auto const locale = player.getLocaleCode();
+    ll::form::CustomForm form{sks::ui::formatTitle("essentials.nick", tr("essentials.ui.nick.title", locale))};
+    form.appendInput(
+        "nick",
+        tr("essentials.ui.nick.label", locale),
+        tr("essentials.ui.nick.placeholder", locale)
+    );
+    form.sendTo(player, [](Player& p, ll::form::CustomFormResult const& result, ll::form::FormCancelReason reason) {
+        if (reason.has_value() || !result.has_value()) {
+            return;
+        }
+        auto it = result->find("nick");
+        if (it == result->end()) {
+            return;
+        }
+        auto const* nick = std::get_if<std::string>(&it->second);
+        if (nick == nullptr) {
+            return;
+        }
+        if (auto util = SksEssentials::getInstance().utilityService(); util) {
+            static_cast<void>(util->setOwnNick(p, *nick));
+        }
+    });
+}
+
 } // namespace
 
 void openEssentialsMainMenu(Player& player) {
@@ -196,6 +223,25 @@ void openEssentialsMainMenu(Player& player) {
         form.addItem(tr("essentials.ui.btn.set_spawn", locale), [](Player& p) {
             if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
                 static_cast<void>(warpSvc->setSpawn(p));
+            }
+        });
+    }
+    if (cfg.nick.enabled && ranks.canUseNick(player)) {
+        form.addItem(tr("essentials.ui.btn.nick", locale), [](Player& p) { openNickForm(p); });
+    }
+    if (cfg.hat.enabled && ranks.canUseHat(player)) {
+        form.addItem(tr("essentials.ui.btn.hat", locale), [](Player& p) {
+            sks::core::uiHub().clearNav(p.getXuid());
+            if (auto util = SksEssentials::getInstance().utilityService(); util) {
+                static_cast<void>(util->hat(p));
+            }
+        });
+    }
+    if (cfg.trash.enabled && ranks.canUseTrash(player)) {
+        form.addItem(tr("essentials.ui.btn.trash", locale), [](Player& p) {
+            sks::core::uiHub().clearNav(p.getXuid());
+            if (auto util = SksEssentials::getInstance().utilityService(); util) {
+                static_cast<void>(util->openTrashConfirm(p));
             }
         });
     }

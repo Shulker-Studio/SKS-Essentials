@@ -11,11 +11,13 @@
 namespace sks::essentials {
 
 class BackService;
+class EssentialsApiProvider;
 class EssentialsRepository;
 class HomeService;
 class RtpService;
 class TeleportEngine;
 class TpaManager;
+class UtilityService;
 class WarpService;
 
 class SksEssentials {
@@ -41,6 +43,7 @@ public:
     [[nodiscard]] std::shared_ptr<TpaManager>           tpaManager() const { return mTpaManager; }
     [[nodiscard]] std::shared_ptr<BackService>          backService() const { return mBackService; }
     [[nodiscard]] std::shared_ptr<RtpService>           rtpService() const { return mRtpService; }
+    [[nodiscard]] std::shared_ptr<UtilityService>       utilityService() const { return mUtilityService; }
 
     bool load();
     bool enable();
@@ -56,10 +59,12 @@ private:
     std::shared_ptr<TeleportEngine>       mTeleportEngine;
     std::shared_ptr<HomeService>          mHomeService;
     std::shared_ptr<WarpService>          mWarpService;
-    std::shared_ptr<TpaManager>           mTpaManager;
-    std::shared_ptr<BackService>          mBackService;
-    std::shared_ptr<RtpService>           mRtpService;
-    ll::event::ListenerPtr                mCoreReloadListener;
+    std::shared_ptr<TpaManager>            mTpaManager;
+    std::shared_ptr<BackService>           mBackService;
+    std::shared_ptr<RtpService>            mRtpService;
+    std::shared_ptr<UtilityService>        mUtilityService;
+    std::shared_ptr<EssentialsApiProvider> mApiProvider;
+    ll::event::ListenerPtr                 mCoreReloadListener;
 };
 
 } // namespace sks::essentials

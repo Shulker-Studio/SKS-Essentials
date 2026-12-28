@@ -5,6 +5,7 @@
 #include "event/PreTeleportEventEmitter.h"
 #include "home/HomeService.h"
 #include "rtp/RtpService.h"
+#include "service/EssentialsApiProvider.h"
 #include "sks/core/Core.h"
 #include "sks/core/CoreReloadEvent.h"
 #include "sks/core/DbService.h"
@@ -14,10 +15,12 @@
 #include "teleport/TeleportEngine.h"
 #include "tpa/TpaManager.h"
 #include "ui/EssentialsForms.h"
+#include "utility/UtilityCommands.h"
 #include "warp/WarpService.h"
 
 #include "ll/api/event/EventBus.h"
 #include "ll/api/mod/RegisterHelper.h"
+#include "ll/api/service/ServiceManager.h"
 
 #include "mc/world/actor/player/Player.h"
 
@@ -91,7 +94,12 @@ bool SksEssentials::enable() {
     mTpaManager  = std::make_shared<TpaManager>(mConfig, mRankBridge, *mTeleportEngine);
     mBackService = std::make_shared<BackService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
     mBackService->start();
-    mRtpService  = std::make_shared<RtpService>(mConfig, mRankBridge, *mTeleportEngine);
+    mRtpService     = std::make_shared<RtpService>(mConfig, mRankBridge, *mTeleportEngine);
+    mUtilityService = std::make_shared<UtilityService>(mConfig, *mRepository, mRankBridge);
+    mApiProvider    = std::make_shared<EssentialsApiProvider>(mConfig, *mRepository);
+    if (!ll::service::ServiceManager::getInstance().registerService(mApiProvider)) {
+        logger.warn("Failed to register IEssentialsService with ServiceManager.");
+    }
 
     auto& bus           = ll::event::EventBus::getInstance();
     mCoreReloadListener = bus.emplaceListener<sks::core::CoreReloadEvent>(
@@ -111,6 +119,7 @@ bool SksEssentials::enable() {
 
     registerHubEntry();
     registerEssentialsCommands();
+    registerUtilityCommands();
     return true;
 }
 
@@ -126,6 +135,9 @@ bool SksEssentials::disable() {
     if (mTpaManager) {
         mTpaManager->clear();
     }
+    if (mUtilityService) {
+        mUtilityService->clear();
+    }
 
     if (mCoreReloadListener) {
         try {
@@ -135,9 +147,12 @@ bool SksEssentials::disable() {
     }
 
     mRankBridge.unsubscribe();
+    ll::service::ServiceManager::getInstance().unregisterService(getSelf());
     sks::core::uiHub().unregisterByOwner(kModName);
     sks::core::db().cancelByOwner(kModName);
 
+    mUtilityService.reset();
+    mApiProvider.reset();
     mRtpService.reset();
     mBackService.reset();
     mTpaManager.reset();

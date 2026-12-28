@@ -343,6 +343,50 @@ int RankBridge::getRtpMaxTries(std::string_view xuid) const {
     return getInt(xuid, "sks.essentials.rtp.max_tries", mConfig.get().rtp.maxTries, 1);
 }
 
+bool RankBridge::canUseNick(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.nick", true);
+}
+
+bool RankBridge::canUseNickOthers(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.nick.others", false, true);
+}
+
+bool RankBridge::canUseHat(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.hat", true);
+}
+
+bool RankBridge::canUseHeal(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.heal", false, true);
+}
+
+bool RankBridge::canUseHealOthers(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.heal.others", false, true);
+}
+
+int RankBridge::getHealCooldown(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.heal.cooldown", mConfig.get().heal.cooldown, 0);
+}
+
+bool RankBridge::canUseFeed(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.feed", false, true);
+}
+
+bool RankBridge::canUseFeedOthers(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.feed.others", false, true);
+}
+
+int RankBridge::getFeedCooldown(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.feed.cooldown", mConfig.get().feed.cooldown, 0);
+}
+
+bool RankBridge::canUseTrash(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.trash", true);
+}
+
+bool RankBridge::canUseSuicide(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.suicide", true);
+}
+
 bool RankBridge::canBypassCooldown(Player const& player) const {
     return hasPermission(player, "sks.essentials.teleport.bypass_cooldown", false, true);
 }
