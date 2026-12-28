@@ -9,6 +9,7 @@
 #include "sks/core/Core.h"
 #include "sks/core/CoreReloadEvent.h"
 #include "sks/core/DbService.h"
+#include "sks/core/PlaceholderService.h"
 #include "sks/core/Types.h"
 #include "sks/core/UiHubService.h"
 #include "storage/EssentialsRepository.h"
@@ -24,6 +25,7 @@
 
 #include "mc/world/actor/player/Player.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -58,6 +60,61 @@ void SksEssentials::registerHubEntry() {
         }
     };
     static_cast<void>(sks::core::uiHub().registerEntry(std::move(entry)));
+}
+
+void SksEssentials::registerPlaceholders() {
+    auto&                                 papi     = sks::core::placeholder();
+    std::weak_ptr<EssentialsRepository>   weakRepo = mRepository;
+    std::weak_ptr<HomeService>            weakHome = mHomeService;
+
+    static_cast<void>(papi.registerPlaceholder(
+        kModName,
+        "sks_nick",
+        [weakRepo](std::string_view playerXuid, std::string_view) -> std::optional<std::string> {
+            if (playerXuid.empty()) {
+                return std::nullopt;
+            }
+            auto repo = weakRepo.lock();
+            if (!repo) {
+                return std::nullopt;
+            }
+            auto nick = repo->getNick(playerXuid);
+            if (!nick.has_value() || nick->empty()) {
+                return std::nullopt;
+            }
+            return nick;
+        }
+    ));
+
+    static_cast<void>(papi.registerPlaceholder(
+        kModName,
+        "sks_homes_count",
+        [weakHome](std::string_view playerXuid, std::string_view) -> std::optional<std::string> {
+            if (playerXuid.empty()) {
+                return std::nullopt;
+            }
+            auto home = weakHome.lock();
+            if (!home) {
+                return std::nullopt;
+            }
+            return std::to_string(home->getHomeCount(playerXuid));
+        }
+    ));
+
+    static_cast<void>(papi.registerPlaceholder(
+        kModName,
+        "sks_homes_max",
+        [weakHome](std::string_view playerXuid, std::string_view) -> std::optional<std::string> {
+            if (playerXuid.empty()) {
+                return std::nullopt;
+            }
+            auto home = weakHome.lock();
+            if (!home) {
+                return std::nullopt;
+            }
+            return std::to_string(home->getHomeMax(playerXuid));
+        }
+    ));
 }
 
 bool SksEssentials::load() {
@@ -117,6 +174,7 @@ bool SksEssentials::enable() {
         logger.info("sks-ranks-api header not present; running with EssentialsConfig and OP fallback.");
     }
 
+    registerPlaceholders();
     registerHubEntry();
     registerEssentialsCommands();
     registerUtilityCommands();
@@ -146,6 +204,7 @@ bool SksEssentials::disable() {
         mCoreReloadListener.reset();
     }
 
+    sks::core::placeholder().unregisterByOwner(kModName);
     mRankBridge.unsubscribe();
     ll::service::ServiceManager::getInstance().unregisterService(getSelf());
     sks::core::uiHub().unregisterByOwner(kModName);
