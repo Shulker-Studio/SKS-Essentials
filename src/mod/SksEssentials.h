@@ -10,9 +10,12 @@
 
 namespace sks::essentials {
 
+class BackService;
 class EssentialsRepository;
 class HomeService;
+class RtpService;
 class TeleportEngine;
+class TpaManager;
 class WarpService;
 
 class SksEssentials {
@@ -35,6 +38,9 @@ public:
     [[nodiscard]] std::shared_ptr<TeleportEngine>       teleportEngine() const { return mTeleportEngine; }
     [[nodiscard]] std::shared_ptr<HomeService>          homeService() const { return mHomeService; }
     [[nodiscard]] std::shared_ptr<WarpService>          warpService() const { return mWarpService; }
+    [[nodiscard]] std::shared_ptr<TpaManager>           tpaManager() const { return mTpaManager; }
+    [[nodiscard]] std::shared_ptr<BackService>          backService() const { return mBackService; }
+    [[nodiscard]] std::shared_ptr<RtpService>           rtpService() const { return mRtpService; }
 
     bool load();
     bool enable();
@@ -50,6 +56,9 @@ private:
     std::shared_ptr<TeleportEngine>       mTeleportEngine;
     std::shared_ptr<HomeService>          mHomeService;
     std::shared_ptr<WarpService>          mWarpService;
+    std::shared_ptr<TpaManager>           mTpaManager;
+    std::shared_ptr<BackService>          mBackService;
+    std::shared_ptr<RtpService>           mRtpService;
     ll::event::ListenerPtr                mCoreReloadListener;
 };
 

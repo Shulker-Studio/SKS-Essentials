@@ -1,11 +1,14 @@
 #include "command/EssentialsCommands.h"
 
+#include "back/BackService.h"
 #include "bridge/RankBridge.h"
 #include "config/EssentialsConfig.h"
 #include "home/HomeService.h"
 #include "mod/SksEssentials.h"
+#include "rtp/RtpService.h"
 #include "sks/core/Core.h"
 #include "sks/core/IdentityService.h"
+#include "tpa/TpaManager.h"
 #include "ui/EssentialsForms.h"
 #include "warp/WarpService.h"
 
@@ -34,6 +37,10 @@ struct NameParam {
 
 struct TargetPlayerParam {
     std::string player;
+};
+
+struct TpaSelectorParam {
+    std::string target;
 };
 
 namespace {
@@ -474,6 +481,128 @@ void registerEssentialsCommands() {
         }
         if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
             static_cast<void>(warpSvc->setSpawn(*player));
+        }
+    });
+
+    // /tpa <player>
+    auto& tpaCmd = registrar.getOrCreateCommand(
+        "tpa",
+        app.config().translate("essentials.tpa.cmd.desc"),
+        CommandPermissionLevel::Any
+    );
+    tpaCmd.overload<TargetPlayerParam>().required("player").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TargetPlayerParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+                static_cast<void>(tpa->sendRequest(*player, params.player, TpaKind::ToTarget));
+            }
+        }
+    );
+
+    // /tpahere <player>
+    auto& tpaHereCmd = registrar.getOrCreateCommand(
+        "tpahere",
+        app.config().translate("essentials.tpahere.cmd.desc"),
+        CommandPermissionLevel::Any
+    );
+    tpaHereCmd.overload<TargetPlayerParam>().required("player").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TargetPlayerParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+                static_cast<void>(tpa->sendRequest(*player, params.player, TpaKind::HereToSender));
+            }
+        }
+    );
+
+    // /tpaccept [target]
+    auto& tpAcceptCmd = registrar.getOrCreateCommand(
+        "tpaccept",
+        app.config().translate("essentials.tpaccept.cmd.desc"),
+        CommandPermissionLevel::Any
+    );
+    tpAcceptCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
+        auto* player = requirePlayer(origin, output);
+        if (player == nullptr) {
+            return;
+        }
+        if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+            static_cast<void>(tpa->acceptRequest(*player, std::nullopt));
+        }
+    });
+    tpAcceptCmd.overload<TpaSelectorParam>().required("target").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TpaSelectorParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+                static_cast<void>(tpa->acceptRequest(*player, params.target));
+            }
+        }
+    );
+
+    // /tpdeny [target]
+    auto& tpDenyCmd = registrar.getOrCreateCommand(
+        "tpdeny",
+        app.config().translate("essentials.tpdeny.cmd.desc"),
+        CommandPermissionLevel::Any
+    );
+    tpDenyCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
+        auto* player = requirePlayer(origin, output);
+        if (player == nullptr) {
+            return;
+        }
+        if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+            static_cast<void>(tpa->denyRequest(*player, std::nullopt));
+        }
+    });
+    tpDenyCmd.overload<TpaSelectorParam>().required("target").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TpaSelectorParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+                static_cast<void>(tpa->denyRequest(*player, params.target));
+            }
+        }
+    );
+
+    // /back
+    auto& backCmd = registrar.getOrCreateCommand(
+        "back",
+        app.config().translate("essentials.back.cmd.desc"),
+        CommandPermissionLevel::Any
+    );
+    backCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
+        auto* player = requirePlayer(origin, output);
+        if (player == nullptr) {
+            return;
+        }
+        if (auto back = SksEssentials::getInstance().backService(); back) {
+            static_cast<void>(back->teleportBack(*player));
+        }
+    });
+
+    // /rtp
+    auto& rtpCmd = registrar.getOrCreateCommand(
+        "rtp",
+        app.config().translate("essentials.rtp.cmd.desc"),
+        CommandPermissionLevel::Any
+    );
+    rtpCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
+        auto* player = requirePlayer(origin, output);
+        if (player == nullptr) {
+            return;
+        }
+        if (auto rtp = SksEssentials::getInstance().rtpService(); rtp) {
+            static_cast<void>(rtp->randomTeleport(*player));
         }
     });
 }

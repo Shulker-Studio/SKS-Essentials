@@ -66,6 +66,24 @@ public:
     [[nodiscard]] int  getSpawnCooldown(std::string_view xuid) const;
     [[nodiscard]] int  getSpawnWarmup(std::string_view xuid) const;
 
+    [[nodiscard]] bool canUseTpa(Player const& player) const;
+    [[nodiscard]] bool canUseTpaHere(Player const& player) const;
+    [[nodiscard]] bool canUseTpAccept(Player const& player) const;
+    [[nodiscard]] bool canUseTpDeny(Player const& player) const;
+    [[nodiscard]] int  getTpaCooldown(std::string_view xuid) const;
+    [[nodiscard]] int  getTpaWarmup(std::string_view xuid) const;
+
+    [[nodiscard]] bool canUseBack(Player const& player) const;
+    [[nodiscard]] int  getBackCooldown(std::string_view xuid) const;
+    [[nodiscard]] int  getBackWarmup(std::string_view xuid) const;
+
+    [[nodiscard]] bool canUseRtp(Player const& player) const;
+    [[nodiscard]] int  getRtpCooldown(std::string_view xuid) const;
+    [[nodiscard]] int  getRtpWarmup(std::string_view xuid) const;
+    [[nodiscard]] int  getRtpMinDistance(std::string_view xuid) const;
+    [[nodiscard]] int  getRtpMaxDistance(std::string_view xuid) const;
+    [[nodiscard]] int  getRtpMaxTries(std::string_view xuid) const;
+
     [[nodiscard]] bool canBypassCooldown(Player const& player) const;
     [[nodiscard]] bool canBypassWarmup(Player const& player) const;
 

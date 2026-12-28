@@ -106,6 +106,12 @@ void sendTeleportOutcomeMessage(
     case TeleportOutcome::InvalidTarget:
         player->sendMessage(tr(cfg, "essentials.tp.invalid_target", locale));
         break;
+    case TeleportOutcome::NoSafePos:
+        player->sendMessage(tr(cfg, "essentials.tp.no_safe_pos", locale));
+        break;
+    case TeleportOutcome::Timeout:
+        player->sendMessage(tr(cfg, "essentials.tp.timeout", locale));
+        break;
     case TeleportOutcome::PlayerOffline:
         break;
     }

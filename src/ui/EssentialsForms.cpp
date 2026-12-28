@@ -1,9 +1,11 @@
 #include "ui/EssentialsForms.h"
 
+#include "back/BackService.h"
 #include "bridge/RankBridge.h"
 #include "config/EssentialsConfig.h"
 #include "home/HomeService.h"
 #include "mod/SksEssentials.h"
+#include "rtp/RtpService.h"
 #include "sks/core/Core.h"
 #include "sks/core/UiHubService.h"
 #include "sks/ui/FormHelper.hpp"
@@ -165,6 +167,22 @@ void openEssentialsMainMenu(Player& player) {
             sks::core::uiHub().clearNav(p.getXuid());
             if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
                 static_cast<void>(warpSvc->teleportSpawn(p));
+            }
+        });
+    }
+    if (cfg.back.enabled && ranks.canUseBack(player)) {
+        form.addItem(tr("essentials.ui.btn.back", locale), [](Player& p) {
+            sks::core::uiHub().clearNav(p.getXuid());
+            if (auto backSvc = SksEssentials::getInstance().backService(); backSvc) {
+                static_cast<void>(backSvc->teleportBack(p));
+            }
+        });
+    }
+    if (cfg.rtp.enabled && ranks.canUseRtp(player)) {
+        form.addItem(tr("essentials.ui.btn.rtp", locale), [](Player& p) {
+            sks::core::uiHub().clearNav(p.getXuid());
+            if (auto rtpSvc = SksEssentials::getInstance().rtpService(); rtpSvc) {
+                static_cast<void>(rtpSvc->randomTeleport(p));
             }
         });
     }

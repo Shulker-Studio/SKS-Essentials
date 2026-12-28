@@ -283,6 +283,66 @@ int RankBridge::getSpawnWarmup(std::string_view xuid) const {
     return getInt(xuid, "sks.essentials.spawn.warmup", mConfig.get().spawn.warmup, 0);
 }
 
+bool RankBridge::canUseTpa(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.tpa", true);
+}
+
+bool RankBridge::canUseTpaHere(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.tpahere", true);
+}
+
+bool RankBridge::canUseTpAccept(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.tpaccept", true);
+}
+
+bool RankBridge::canUseTpDeny(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.tpdeny", true);
+}
+
+int RankBridge::getTpaCooldown(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.tpa.cooldown", mConfig.get().tpa.cooldown, 0);
+}
+
+int RankBridge::getTpaWarmup(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.tpa.warmup", mConfig.get().tpa.warmup, 0);
+}
+
+bool RankBridge::canUseBack(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.back", true);
+}
+
+int RankBridge::getBackCooldown(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.back.cooldown", mConfig.get().back.cooldown, 0);
+}
+
+int RankBridge::getBackWarmup(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.back.warmup", mConfig.get().back.warmup, 0);
+}
+
+bool RankBridge::canUseRtp(Player const& player) const {
+    return hasPermission(player, "sks.essentials.command.rtp", true);
+}
+
+int RankBridge::getRtpCooldown(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.rtp.cooldown", mConfig.get().rtp.cooldown, 0);
+}
+
+int RankBridge::getRtpWarmup(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.rtp.warmup", mConfig.get().rtp.warmup, 0);
+}
+
+int RankBridge::getRtpMinDistance(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.rtp.min_distance", mConfig.get().rtp.minDistance, 0);
+}
+
+int RankBridge::getRtpMaxDistance(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.rtp.max_distance", mConfig.get().rtp.maxDistance, 0);
+}
+
+int RankBridge::getRtpMaxTries(std::string_view xuid) const {
+    return getInt(xuid, "sks.essentials.rtp.max_tries", mConfig.get().rtp.maxTries, 1);
+}
+
 bool RankBridge::canBypassCooldown(Player const& player) const {
     return hasPermission(player, "sks.essentials.teleport.bypass_cooldown", false, true);
 }

@@ -1,8 +1,10 @@
 #include "mod/SksEssentials.h"
 
+#include "back/BackService.h"
 #include "command/EssentialsCommands.h"
 #include "event/PreTeleportEventEmitter.h"
 #include "home/HomeService.h"
+#include "rtp/RtpService.h"
 #include "sks/core/Core.h"
 #include "sks/core/CoreReloadEvent.h"
 #include "sks/core/DbService.h"
@@ -10,6 +12,7 @@
 #include "sks/core/UiHubService.h"
 #include "storage/EssentialsRepository.h"
 #include "teleport/TeleportEngine.h"
+#include "tpa/TpaManager.h"
 #include "ui/EssentialsForms.h"
 #include "warp/WarpService.h"
 
@@ -80,11 +83,15 @@ bool SksEssentials::enable() {
         return false;
     }
 
-    mTeleportEngine = std::make_shared<TeleportEngine>(mConfig);
+    mTeleportEngine = std::make_shared<TeleportEngine>(mConfig, *mRepository);
     mTeleportEngine->start();
 
     mHomeService = std::make_shared<HomeService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
     mWarpService = std::make_shared<WarpService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
+    mTpaManager  = std::make_shared<TpaManager>(mConfig, mRankBridge, *mTeleportEngine);
+    mBackService = std::make_shared<BackService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
+    mBackService->start();
+    mRtpService  = std::make_shared<RtpService>(mConfig, mRankBridge, *mTeleportEngine);
 
     auto& bus           = ll::event::EventBus::getInstance();
     mCoreReloadListener = bus.emplaceListener<sks::core::CoreReloadEvent>(
@@ -113,6 +120,12 @@ bool SksEssentials::disable() {
     if (mTeleportEngine) {
         mTeleportEngine->shutdown();
     }
+    if (mBackService) {
+        mBackService->stop();
+    }
+    if (mTpaManager) {
+        mTpaManager->clear();
+    }
 
     if (mCoreReloadListener) {
         try {
@@ -125,6 +138,9 @@ bool SksEssentials::disable() {
     sks::core::uiHub().unregisterByOwner(kModName);
     sks::core::db().cancelByOwner(kModName);
 
+    mRtpService.reset();
+    mBackService.reset();
+    mTpaManager.reset();
     mWarpService.reset();
     mHomeService.reset();
     mTeleportEngine.reset();

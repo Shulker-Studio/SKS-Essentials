@@ -2,50 +2,196 @@
 
 #include "config/EssentialsConfig.h"
 #include "sks/essentials/PreTeleportEvent.h"
+#include "storage/EssentialsRepository.h"
 
 #include "ll/api/chrono/GameChrono.h"
 #include "ll/api/coro/CoroTask.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/entity/ActorHurtEvent.h"
+#include "ll/api/event/player/PlayerDisconnectEvent.h"
+#include "ll/api/event/player/PlayerJoinEvent.h"
+#include "ll/api/event/player/PlayerUseItemEvent.h"
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 
 #include "mc/deps/core/math/Vec2.h"
+#include "mc/deps/vanilla_components/StateVectorComponent.h"
 #include "mc/world/actor/Actor.h"
+#include "mc/world/actor/ActorDamageSource.h"
+#include "mc/world/actor/BuiltInActorComponents.h"
 #include "mc/world/actor/player/Player.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/level/BlockPos.h"
+#include "mc/world/level/BlockSource.h"
+#include "mc/world/level/ChunkPos.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/block/Block.h"
+#include "mc/world/level/block/BlockType.h"
+#include "mc/world/level/chunk/ChunkSource.h"
+#include "mc/world/level/chunk/ChunkState.h"
+#include "mc/world/level/chunk/ChunkTerrainDataState.h"
+#include "mc/world/level/chunk/LevelChunk.h"
+#include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionType.h"
+#include "mc/world/level/material/Material.h"
+#include "mc/world/phys/AABB.h"
 
+#include <algorithm>
 #include <cmath>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace sks::essentials {
 
 namespace {
+
+constexpr float  kHoverY          = 3389.0f;
+constexpr auto   kFallGraceDur    = std::chrono::milliseconds{1500}; // 30 ticks
+constexpr int    kNetherMaxFloorY = 120;                             // headY <= 122
 
 bool isFiniteLocation(Location const& loc) {
     return std::isfinite(loc.x) && std::isfinite(loc.y) && std::isfinite(loc.z) && std::isfinite(loc.yaw)
         && std::isfinite(loc.pitch);
 }
 
+bool isHazardBlock(std::string_view typeName) {
+    static std::unordered_set<std::string_view> const kHazards{
+        "minecraft:lava",
+        "minecraft:flowing_lava",
+        "minecraft:water",
+        "minecraft:flowing_water",
+        "minecraft:magma",
+        "minecraft:fire",
+        "minecraft:soul_fire",
+        "minecraft:campfire",
+        "minecraft:soul_campfire",
+        "minecraft:cactus",
+        "minecraft:powder_snow",
+        "minecraft:sweet_berry_bush",
+        "minecraft:wither_rose",
+        "minecraft:pointed_dripstone",
+        "minecraft:portal",
+        "minecraft:end_portal",
+        "minecraft:end_gateway",
+        "minecraft:web",
+        "minecraft:bubble_column",
+    };
+    return kHazards.contains(typeName);
+}
+
+bool isBlockedHoverItem(std::string_view typeName) {
+    return typeName == "minecraft:ender_pearl" || typeName == "minecraft:chorus_fruit"
+        || typeName == "minecraft:firework_rocket";
+}
+
+bool isPassableSafe(BlockSource const& region, BlockPos const& pos) {
+    Block const& block = region.getBlock(pos);
+    if (!region.getLiquidBlock(pos).isAir() || block.getMaterial().mLiquid) {
+        return false;
+    }
+    if (isHazardBlock(block.getTypeName())) {
+        return false;
+    }
+    if (block.isAir()) {
+        return true;
+    }
+    AABB const col = block.getBlockType().getCollisionShape(block, region, pos, std::nullopt);
+    return col.max.x <= col.min.x || col.max.y <= col.min.y || col.max.z <= col.min.z;
+}
+
+bool isSolidSafeFloor(BlockSource const& region, BlockPos const& pos) {
+    Block const& block = region.getBlock(pos);
+    if (block.isAir() || block.getMaterial().mLiquid || !region.getLiquidBlock(pos).isAir()) {
+        return false;
+    }
+    if (!block.getMaterial().mBlocksMotion) {
+        return false;
+    }
+    if (isHazardBlock(block.getTypeName())) {
+        return false;
+    }
+    AABB const col = block.getBlockType().getCollisionShape(block, region, pos, std::nullopt);
+    return (col.max.x - col.min.x) >= 0.5f && (col.max.z - col.min.z) >= 0.5f && (col.max.y - col.min.y) >= 0.45f;
+}
+
+void removeListenerSafe(ll::event::ListenerPtr& listener) {
+    if (!listener) {
+        return;
+    }
+    try {
+        ll::event::EventBus::getInstance().removeListener(listener);
+    } catch (...) {}
+    listener.reset();
+}
+
 } // namespace
 
-TeleportEngine::TeleportEngine(EssentialsConfigManager const& config)
+TeleportEngine::TeleportEngine(EssentialsConfigManager const& config, EssentialsRepository& repository)
 : mConfig(config),
+  mRepository(repository),
   mSharedState(std::make_shared<SharedState>()) {}
 
 TeleportEngine::~TeleportEngine() { shutdown(); }
+
+void TeleportEngine::zeroPlayerMotion(Player& player) {
+    player.mBuiltInComponents->mStateVectorComponent->mPosDelta = Vec3{0.0f, 0.0f, 0.0f};
+    player.lerpMotion(Vec3{0.0f, 0.0f, 0.0f});
+    player.setFallDistance(0.0f);
+    if (player.isGliding()) {
+        player.stopGliding();
+    }
+}
+
+void TeleportEngine::grantFallGraceLocked(std::string_view xuid) {
+    if (xuid.empty()) {
+        return;
+    }
+    auto const expiry = SteadyClock::now() + kFallGraceDur;
+    mFallGraceUntil.insert_or_assign(std::string{xuid}, expiry);
+}
 
 void TeleportEngine::start() {
     if (mSharedState) {
         mSharedState->aborted.store(true);
         mSharedState->cv.notifyAll(true);
     }
+    mSafeLoopRunning.store(false);
     mSharedState = std::make_shared<SharedState>();
 
-    if (!mHurtListener) {
-        auto& bus     = ll::event::EventBus::getInstance();
-        mHurtListener = bus.emplaceListener<ll::event::entity::ActorHurtEvent>(
+    auto& bus = ll::event::EventBus::getInstance();
+
+    if (!mHurtHighestListener) {
+        mHurtHighestListener = bus.emplaceListener<ll::event::entity::ActorHurtEvent>(
+            [this](ll::event::entity::ActorHurtEvent& ev) {
+                auto& actor = ev.self();
+                if (!actor.isPlayer()) {
+                    return;
+                }
+                auto const xuid = static_cast<Player&>(actor).getXuid();
+                if (xuid.empty()) {
+                    return;
+                }
+                auto const now = SteadyClock::now();
+                std::lock_guard lock{mMutex};
+                if (auto it = mSafeTasks.find(xuid); it != mSafeTasks.end()) {
+                    if (it->second.phase == SafePhase::Hovering || it->second.phase == SafePhase::ReadyDelay) {
+                        ev.cancel();
+                        return;
+                    }
+                }
+                if (ev.source().isFallDamage()) {
+                    if (auto git = mFallGraceUntil.find(xuid); git != mFallGraceUntil.end() && now < git->second) {
+                        ev.cancel();
+                    }
+                }
+            },
+            ll::event::EventPriority::Highest
+        );
+    }
+
+    if (!mHurtLowestListener) {
+        mHurtLowestListener = bus.emplaceListener<ll::event::entity::ActorHurtEvent>(
             [this](ll::event::entity::ActorHurtEvent& ev) {
                 if (ev.isCancelled() || ev.damage() <= 0.0f) {
                     return;
@@ -59,14 +205,90 @@ void TeleportEngine::start() {
                     return;
                 }
                 std::lock_guard lock{mMutex};
-                auto            it = mActiveWarmups.find(xuid);
-                if (it != mActiveWarmups.end() && it->second.cancelOnDamage) {
+                if (auto it = mActiveWarmups.find(xuid); it != mActiveWarmups.end() && it->second.cancelOnDamage) {
+                    it->second.damaged = true;
+                }
+                if (auto it = mSafeTasks.find(xuid); it != mSafeTasks.end() && it->second.phase == SafePhase::Warmup
+                                                     && it->second.cancelOnDamage) {
                     it->second.damaged = true;
                 }
             },
             ll::event::EventPriority::Lowest
         );
     }
+
+    if (!mUseItemListener) {
+        mUseItemListener = bus.emplaceListener<ll::event::player::PlayerUseItemEvent>(
+            [this](ll::event::player::PlayerUseItemEvent& ev) {
+                auto const xuid = ev.self().getXuid();
+                if (xuid.empty()) {
+                    return;
+                }
+                bool hovering = false;
+                {
+                    std::lock_guard lock{mMutex};
+                    auto            it = mSafeTasks.find(xuid);
+                    hovering = it != mSafeTasks.end()
+                            && (it->second.phase == SafePhase::Hovering || it->second.phase == SafePhase::ReadyDelay);
+                }
+                if (hovering && isBlockedHoverItem(ev.item().getTypeName())) {
+                    ev.cancel();
+                }
+            },
+            ll::event::EventPriority::Highest
+        );
+    }
+
+    if (!mDisconnectListener) {
+        mDisconnectListener = bus.emplaceListener<ll::event::player::PlayerDisconnectEvent>(
+            [this](ll::event::player::PlayerDisconnectEvent& ev) {
+                auto const xuid = ev.self().getXuid();
+                if (xuid.empty()) {
+                    return;
+                }
+                // Intentionally keep sks_ess_tp_rollbacks record if hovering so PlayerJoinEvent rolls back.
+                std::lock_guard lock{mMutex};
+                mSafeTasks.erase(xuid);
+            },
+            ll::event::EventPriority::Normal
+        );
+    }
+
+    if (!mJoinListener) {
+        mJoinListener = bus.emplaceListener<ll::event::player::PlayerJoinEvent>(
+            [this](ll::event::player::PlayerJoinEvent& ev) {
+                auto& player = ev.self();
+                if (player.isSimulated()) {
+                    return;
+                }
+                auto const xuid = player.getXuid();
+                if (xuid.empty()) {
+                    return;
+                }
+                auto const rollback = mRepository.getRollback(xuid);
+                if (!rollback.has_value()) {
+                    return;
+                }
+                {
+                    std::lock_guard lock{mMutex};
+                    if (auto it = mSafeTasks.find(xuid);
+                        it != mSafeTasks.end()
+                        && (it->second.phase == SafePhase::Hovering || it->second.phase == SafePhase::ReadyDelay)) {
+                        return;
+                    }
+                }
+                auto state = mSharedState;
+                if (!state || state->aborted.load()) {
+                    return;
+                }
+                runRejoinRollbackCoro(this, std::move(state), xuid, rollback->location)
+                    .launch(ll::thread::ServerThreadExecutor::getDefault());
+            },
+            ll::event::EventPriority::Normal
+        );
+    }
+
+    ensureSafeLoopRunning();
 }
 
 void TeleportEngine::shutdown() {
@@ -74,17 +296,53 @@ void TeleportEngine::shutdown() {
         mSharedState->aborted.store(true);
         mSharedState->cv.notifyAll(true);
     }
+    mSafeLoopRunning.store(false);
 
-    if (mHurtListener) {
-        try {
-            ll::event::EventBus::getInstance().removeListener(mHurtListener);
-        } catch (...) {}
-        mHurtListener.reset();
+    removeListenerSafe(mHurtHighestListener);
+    removeListenerSafe(mHurtLowestListener);
+    removeListenerSafe(mUseItemListener);
+    removeListenerSafe(mDisconnectListener);
+    removeListenerSafe(mJoinListener);
+
+    std::vector<SafeTask> tasksToRollback;
+    {
+        std::lock_guard lock{mMutex};
+        tasksToRollback.reserve(mSafeTasks.size());
+        for (auto& [_, task] : mSafeTasks) {
+            tasksToRollback.push_back(std::move(task));
+        }
+        mSafeTasks.clear();
+        mActiveWarmups.clear();
+        mFallGraceUntil.clear();
+        mCooldowns.clear();
     }
 
-    std::lock_guard lock{mMutex};
-    mActiveWarmups.clear();
-    mCooldowns.clear();
+    for (auto const& task : tasksToRollback) {
+        if (task.phase == SafePhase::Hovering || task.phase == SafePhase::ReadyDelay) {
+            if (auto* player = findOnlinePlayer(task.playerXuid); player != nullptr) {
+                zeroPlayerMotion(*player);
+                player->teleport(
+                    Vec3{task.sourcePos.x, task.sourcePos.y, task.sourcePos.z},
+                    DimensionType{task.sourcePos.dimId},
+                    Vec2{task.sourcePos.pitch, task.sourcePos.yaw}
+                );
+                mRepository.deleteRollback(task.playerXuid);
+            }
+            // If offline, keep DB rollback record for next join.
+        }
+        invokeFinish(task.onFinish, TeleportOutcome::Aborted);
+    }
+}
+
+void TeleportEngine::ensureSafeLoopRunning() {
+    auto state = mSharedState;
+    if (!state || state->aborted.load()) {
+        return;
+    }
+    bool expected = false;
+    if (mSafeLoopRunning.compare_exchange_strong(expected, true)) {
+        runSafeTaskLoop(this, std::move(state)).launch(ll::thread::ServerThreadExecutor::getDefault());
+    }
 }
 
 Location TeleportEngine::captureLocation(Player const& player) {
@@ -111,9 +369,40 @@ Player* TeleportEngine::findOnlinePlayer(std::string_view xuid) {
     return level->findPlayer([xuid](Player const& candidate) { return candidate.getXuid() == xuid; });
 }
 
+std::optional<Location> TeleportEngine::findSafeY(
+    BlockSource const& region,
+    int32_t            dimId,
+    int                x,
+    int                z,
+    float              yaw,
+    float              pitch
+) {
+    int const minY      = static_cast<int>(region.getMinHeight());
+    int const maxY      = static_cast<int>(region.getMaxHeight()) - 1;
+    int const maxFloorY = (dimId == 1) ? std::min(kNetherMaxFloorY, maxY - 2) : (maxY - 2);
+
+    for (int floorY = maxFloorY; floorY >= minY; --floorY) {
+        BlockPos const floorPos{x, floorY, z};
+        BlockPos const feetPos{x, floorY + 1, z};
+        BlockPos const headPos{x, floorY + 2, z};
+        if (isSolidSafeFloor(region, floorPos) && isPassableSafe(region, feetPos) && isPassableSafe(region, headPos)) {
+            return Location{
+                .dimId = dimId,
+                .x     = static_cast<float>(x) + 0.5f,
+                .y     = static_cast<float>(floorY + 1),
+                .z     = static_cast<float>(z) + 0.5f,
+                .yaw   = yaw,
+                .pitch = pitch,
+            };
+        }
+    }
+    return std::nullopt;
+}
+
 bool TeleportEngine::isBusy(std::string_view xuid) const {
-    std::lock_guard lock{mMutex};
-    return mActiveWarmups.contains(std::string{xuid});
+    std::string const key{xuid};
+    std::lock_guard   lock{mMutex};
+    return mActiveWarmups.contains(key) || mSafeTasks.contains(key);
 }
 
 std::string TeleportEngine::makeCooldownMapKey(std::string_view ownerXuid, std::string_view key) {
@@ -134,14 +423,10 @@ int TeleportEngine::getRemainingCooldown(std::string_view ownerXuid, std::string
 
     std::lock_guard lock{mMutex};
     auto            it = mCooldowns.find(mapKey);
-    if (it == mCooldowns.end()) {
+    if (it == mCooldowns.end() || it->second <= now) {
         return 0;
     }
-    if (it->second <= now) {
-        return 0;
-    }
-    auto const remainingMs =
-        std::chrono::duration_cast<std::chrono::milliseconds>(it->second - now).count();
+    auto const remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(it->second - now).count();
     return static_cast<int>((remainingMs + 999) / 1000);
 }
 
@@ -149,8 +434,8 @@ void TeleportEngine::setCooldown(std::string_view ownerXuid, std::string_view ke
     if (ownerXuid.empty() || key.empty() || seconds <= 0) {
         return;
     }
-    auto const mapKey = makeCooldownMapKey(ownerXuid, key);
-    auto const expire = SteadyClock::now() + std::chrono::seconds{seconds};
+    auto const      mapKey = makeCooldownMapKey(ownerXuid, key);
+    auto const      expire = SteadyClock::now() + std::chrono::seconds{seconds};
     std::lock_guard lock{mMutex};
     mCooldowns.insert_or_assign(mapKey, expire);
 }
@@ -197,6 +482,37 @@ TeleportOutcome TeleportEngine::commitTeleport(TeleportRequest const& req, std::
     return TeleportOutcome::Success;
 }
 
+bool TeleportEngine::enterHoverUnlocked(
+    std::string_view playerXuid,
+    int32_t          targetDimId,
+    int              hoverX,
+    int              hoverZ,
+    Player&          player,
+    Location&        outSourcePos
+) {
+    Location const sourcePos = captureLocation(player);
+    auto const     res       = mRepository.upsertRollbackSync(
+        RollbackRecord{
+            .xuid      = std::string{playerXuid},
+            .location  = sourcePos,
+            .createdAt = EssentialsRepository::nowUnixSeconds(),
+        }
+    );
+    if (!res) {
+        return false;
+    }
+
+    outSourcePos = sourcePos;
+    player.stopRiding(true, false, false, true);
+    zeroPlayerMotion(player);
+    player.teleport(
+        Vec3{static_cast<float>(hoverX) + 0.5f, kHoverY, static_cast<float>(hoverZ) + 0.5f},
+        DimensionType{targetDimId},
+        Vec2{sourcePos.pitch, sourcePos.yaw}
+    );
+    return true;
+}
+
 bool TeleportEngine::requestTeleport(TeleportRequest req) {
     if (req.playerXuid.empty()) {
         invokeFinish(req.onFinish, TeleportOutcome::PlayerOffline);
@@ -228,7 +544,7 @@ bool TeleportEngine::requestTeleport(TeleportRequest req) {
 
     {
         std::lock_guard lock{mMutex};
-        if (mActiveWarmups.contains(req.playerXuid)) {
+        if (mActiveWarmups.contains(req.playerXuid) || mSafeTasks.contains(req.playerXuid)) {
             invokeFinish(req.onFinish, TeleportOutcome::Busy);
             return false;
         }
@@ -266,15 +582,131 @@ bool TeleportEngine::requestTeleport(TeleportRequest req) {
     return true;
 }
 
+bool TeleportEngine::startSafeTeleport(SafeTeleportRequest req) {
+    if (req.playerXuid.empty()) {
+        invokeFinish(req.onFinish, TeleportOutcome::PlayerOffline);
+        return false;
+    }
+
+    std::string const cooldownOwner = req.cooldownOwnerXuid.empty() ? req.playerXuid : req.cooldownOwnerXuid;
+    if (req.cooldownSeconds > 0) {
+        int const remainingCd = getRemainingCooldown(cooldownOwner, req.cooldownKey);
+        if (remainingCd > 0) {
+            invokeFinish(req.onFinish, TeleportOutcome::OnCooldown, remainingCd);
+            return false;
+        }
+    }
+
+    auto* player = findOnlinePlayer(req.playerXuid);
+    if (player == nullptr) {
+        invokeFinish(req.onFinish, TeleportOutcome::PlayerOffline);
+        return false;
+    }
+    if (player->isDead()) {
+        invokeFinish(req.onFinish, TeleportOutcome::PlayerDead);
+        return false;
+    }
+
+    auto level = ll::service::getLevel();
+    if (!level) {
+        invokeFinish(req.onFinish, TeleportOutcome::InvalidTarget);
+        return false;
+    }
+    auto dim = level->getOrCreateDimension(DimensionType{req.targetDimId}).lock();
+    if (!dim || !dim->mChunkSource) {
+        invokeFinish(req.onFinish, TeleportOutcome::InvalidTarget);
+        return false;
+    }
+
+    bool const        immediateHover = (req.warmupSeconds <= 0);
+    std::string const taskXuid       = req.playerXuid;
+    int32_t const     targetDimId    = req.targetDimId;
+    int const         initialX       = req.initialX;
+    int const         initialZ       = req.initialZ;
+    uint64_t          assignedTaskId = 0;
+
+    SafeTask task{
+        .taskId            = 0,
+        .playerXuid        = req.playerXuid,
+        .cooldownOwnerXuid = cooldownOwner,
+        .cooldownKey       = std::move(req.cooldownKey),
+        .reason            = std::move(req.reason),
+        .targetDimId       = req.targetDimId,
+        .hoverX            = req.initialX,
+        .hoverZ            = req.initialZ,
+        .sourcePos         = captureLocation(*player),
+        .startPos          = player->getFeetPos(),
+        .startDimId        = static_cast<int32_t>(player->getDimensionId()),
+        .cancelOnMove      = req.cancelOnMove,
+        .cancelOnDamage    = req.cancelOnDamage,
+        .damaged           = false,
+        .cooldownSeconds   = req.cooldownSeconds,
+        .attemptsLeft      = std::max(0, req.maxAttempts - 1),
+        .pollCount         = 0,
+        .maxPollCount      = std::max(1, req.maxPollCount),
+        .warmupDeadline    = SteadyClock::now() + std::chrono::seconds{std::max(0, req.warmupSeconds)},
+        .phase             = immediateHover ? SafePhase::Hovering : SafePhase::Warmup,
+        .sampleNextXZ      = std::move(req.sampleNextXZ),
+        .onFinish          = std::move(req.onFinish),
+        .onHoverStart      = std::move(req.onHoverStart),
+    };
+
+    {
+        std::lock_guard lock{mMutex};
+        if (mActiveWarmups.contains(taskXuid) || mSafeTasks.contains(taskXuid)) {
+            invokeFinish(task.onFinish, TeleportOutcome::Busy);
+            return false;
+        }
+        assignedTaskId = ++mNextTaskId;
+        task.taskId    = assignedTaskId;
+        mSafeTasks.insert_or_assign(taskXuid, std::move(task));
+    }
+
+    if (immediateHover) {
+        Location freshSourcePos{};
+        if (!enterHoverUnlocked(taskXuid, targetDimId, initialX, initialZ, *player, freshSourcePos)) {
+            std::function<void(TeleportOutcome, int)> finishCb;
+            {
+                std::lock_guard lock{mMutex};
+                if (auto it = mSafeTasks.find(taskXuid);
+                    it != mSafeTasks.end() && it->second.taskId == assignedTaskId) {
+                    finishCb = std::move(it->second.onFinish);
+                    mSafeTasks.erase(it);
+                }
+            }
+            invokeFinish(finishCb, TeleportOutcome::Aborted);
+            return false;
+        }
+
+        std::function<void()> hoverNotify;
+        {
+            std::lock_guard lock{mMutex};
+            if (auto it = mSafeTasks.find(taskXuid); it != mSafeTasks.end() && it->second.taskId == assignedTaskId) {
+                it->second.sourcePos = freshSourcePos;
+                it->second.pollCount = 0;
+                hoverNotify          = it->second.onHoverStart;
+            }
+        }
+        if (hoverNotify) {
+            try {
+                hoverNotify();
+            } catch (...) {}
+        }
+    }
+
+    ensureSafeLoopRunning();
+    return true;
+}
+
 ll::coro::CoroTask<void> TeleportEngine::runWarmupCoro(
     TeleportEngine*              engine,
     std::shared_ptr<SharedState> state,
     TeleportRequest              req
 ) {
-    auto const deadline      = SteadyClock::now() + std::chrono::seconds{req.warmupSeconds};
-    double const tolerance   = engine->mConfig.get().teleport.moveToleranceBlocks;
-    double const tolSq       = tolerance * tolerance;
-    std::string  cooldownOwn = req.cooldownOwnerXuid.empty() ? req.playerXuid : req.cooldownOwnerXuid;
+    auto const  deadline    = SteadyClock::now() + std::chrono::seconds{req.warmupSeconds};
+    double      tolerance   = engine->mConfig.get().teleport.moveToleranceBlocks;
+    double      tolSq       = tolerance * tolerance;
+    std::string cooldownOwn = req.cooldownOwnerXuid.empty() ? req.playerXuid : req.cooldownOwnerXuid;
 
     auto finishAndCleanup = [&](TeleportOutcome outcome) {
         {
@@ -342,6 +774,411 @@ ll::coro::CoroTask<void> TeleportEngine::runWarmupCoro(
             co_return;
         }
     }
+}
+
+ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine, std::shared_ptr<SharedState> state) {
+    struct TaskSnapshot {
+        uint64_t                                            taskId          = 0;
+        std::string                                         playerXuid;
+        std::string                                         cooldownOwnerXuid;
+        std::string                                         cooldownKey;
+        std::string                                         reason;
+        int32_t                                             targetDimId     = 0;
+        int                                                 hoverX          = 0;
+        int                                                 hoverZ          = 0;
+        Location                                            sourcePos{};
+        Vec3                                                startPos{};
+        int32_t                                             startDimId      = 0;
+        bool                                                cancelOnMove    = true;
+        bool                                                cancelOnDamage  = true;
+        bool                                                damaged         = false;
+        int                                                 cooldownSeconds = 0;
+        int                                                 attemptsLeft    = 0;
+        int                                                 pollCount       = 0;
+        int                                                 maxPollCount    = 64;
+        SteadyClock::time_point                             warmupDeadline{};
+        SafePhase                                           phase = SafePhase::Warmup;
+        std::function<std::optional<std::pair<int, int>>()> sampleNextXZ;
+    };
+
+    auto eraseTaskAndTakeFinish = [engine](std::string const& xuid, uint64_t taskId)
+        -> std::optional<std::function<void(TeleportOutcome, int)>> {
+        std::lock_guard lock{engine->mMutex};
+        auto            it = engine->mSafeTasks.find(xuid);
+        if (it == engine->mSafeTasks.end() || it->second.taskId != taskId) {
+            return std::nullopt;
+        }
+        auto cb = std::move(it->second.onFinish);
+        engine->mSafeTasks.erase(it);
+        return cb;
+    };
+
+    auto retryOrRollback = [engine](TaskSnapshot const& snap, Player& player, TeleportOutcome failOutcome) {
+        if (snap.attemptsLeft > 0 && snap.sampleNextXZ) {
+            std::optional<std::pair<int, int>> next;
+            try {
+                next = snap.sampleNextXZ();
+            } catch (...) {}
+            if (next.has_value()) {
+                bool updated = false;
+                {
+                    std::lock_guard lock{engine->mMutex};
+                    auto            it = engine->mSafeTasks.find(snap.playerXuid);
+                    if (it != engine->mSafeTasks.end() && it->second.taskId == snap.taskId) {
+                        it->second.attemptsLeft = snap.attemptsLeft - 1;
+                        it->second.hoverX       = next->first;
+                        it->second.hoverZ       = next->second;
+                        it->second.pollCount    = 0;
+                        it->second.phase        = SafePhase::Hovering;
+                        updated                 = true;
+                    }
+                }
+                if (updated) {
+                    zeroPlayerMotion(player);
+                    player.teleport(
+                        Vec3{
+                            static_cast<float>(next->first) + 0.5f,
+                            kHoverY,
+                            static_cast<float>(next->second) + 0.5f,
+                        },
+                        DimensionType{snap.targetDimId},
+                        Vec2{snap.sourcePos.pitch, snap.sourcePos.yaw}
+                    );
+                }
+                return;
+            }
+        }
+
+        // Exhausted all candidates -> single rollback to sourcePos (no cooldown charged).
+        std::optional<std::function<void(TeleportOutcome, int)>> finishCb;
+        {
+            std::lock_guard lock{engine->mMutex};
+            auto            it = engine->mSafeTasks.find(snap.playerXuid);
+            if (it == engine->mSafeTasks.end() || it->second.taskId != snap.taskId) {
+                return;
+            }
+            engine->grantFallGraceLocked(snap.playerXuid);
+            finishCb = std::move(it->second.onFinish);
+            engine->mSafeTasks.erase(it);
+        }
+
+        zeroPlayerMotion(player);
+        player.teleport(
+            Vec3{snap.sourcePos.x, snap.sourcePos.y, snap.sourcePos.z},
+            DimensionType{snap.sourcePos.dimId},
+            Vec2{snap.sourcePos.pitch, snap.sourcePos.yaw}
+        );
+        engine->mRepository.deleteRollback(snap.playerXuid);
+        if (finishCb.has_value()) {
+            invokeFinish(*finishCb, failOutcome);
+        }
+    };
+
+    uint64_t step = 0;
+
+    while (!state->aborted.load()) {
+        co_await state->cv.waitFor(ll::chrono::ticks{2}, [&state] { return state->aborted.load(); });
+        if (state->aborted.load()) {
+            co_return;
+        }
+
+        ++step;
+        bool const   doPin     = (step % 2 == 0); // every 4 ticks
+        bool const   doPoll    = (step % 5 == 0); // every 10 ticks
+        auto const   now       = SteadyClock::now();
+        double const tolerance = engine->mConfig.get().teleport.moveToleranceBlocks;
+        double const tolSq     = tolerance * tolerance;
+        auto         level     = ll::service::getLevel();
+
+        std::vector<std::string> xuids;
+        {
+            std::lock_guard lock{engine->mMutex};
+            for (auto git = engine->mFallGraceUntil.begin(); git != engine->mFallGraceUntil.end();) {
+                if (now >= git->second) {
+                    git = engine->mFallGraceUntil.erase(git);
+                    continue;
+                }
+                ++git;
+            }
+            xuids.reserve(engine->mSafeTasks.size());
+            for (auto const& [xuid, _] : engine->mSafeTasks) {
+                xuids.push_back(xuid);
+            }
+        }
+
+        for (auto const& xuid : xuids) {
+            if (state->aborted.load()) {
+                co_return;
+            }
+
+            TaskSnapshot snap{};
+            bool         exists = false;
+            {
+                std::lock_guard lock{engine->mMutex};
+                auto            it = engine->mSafeTasks.find(xuid);
+                if (it != engine->mSafeTasks.end()) {
+                    auto const& t = it->second;
+                    snap          = TaskSnapshot{
+                                 .taskId            = t.taskId,
+                                 .playerXuid        = t.playerXuid,
+                                 .cooldownOwnerXuid = t.cooldownOwnerXuid,
+                                 .cooldownKey       = t.cooldownKey,
+                                 .reason            = t.reason,
+                                 .targetDimId       = t.targetDimId,
+                                 .hoverX            = t.hoverX,
+                                 .hoverZ            = t.hoverZ,
+                                 .sourcePos         = t.sourcePos,
+                                 .startPos          = t.startPos,
+                                 .startDimId        = t.startDimId,
+                                 .cancelOnMove      = t.cancelOnMove,
+                                 .cancelOnDamage    = t.cancelOnDamage,
+                                 .damaged           = t.damaged,
+                                 .cooldownSeconds   = t.cooldownSeconds,
+                                 .attemptsLeft      = t.attemptsLeft,
+                                 .pollCount         = t.pollCount,
+                                 .maxPollCount      = t.maxPollCount,
+                                 .warmupDeadline    = t.warmupDeadline,
+                                 .phase             = t.phase,
+                                 .sampleNextXZ      = t.sampleNextXZ,
+                    };
+                    exists = true;
+                }
+            }
+            if (!exists) {
+                continue;
+            }
+
+            auto* player = findOnlinePlayer(xuid);
+            if (player == nullptr) {
+                // Keep rollback DB row when hovering so rejoin rolls back.
+                if (auto cb = eraseTaskAndTakeFinish(xuid, snap.taskId); cb.has_value()) {
+                    invokeFinish(*cb, TeleportOutcome::PlayerOffline);
+                }
+                continue;
+            }
+            if (player->isDead()) {
+                auto cb = eraseTaskAndTakeFinish(xuid, snap.taskId);
+                if (snap.phase == SafePhase::Hovering || snap.phase == SafePhase::ReadyDelay) {
+                    engine->mRepository.deleteRollback(xuid);
+                }
+                if (cb.has_value()) {
+                    invokeFinish(*cb, TeleportOutcome::PlayerDead);
+                }
+                continue;
+            }
+
+            if (snap.phase == SafePhase::Warmup) {
+                if (snap.cancelOnDamage && snap.damaged) {
+                    if (auto cb = eraseTaskAndTakeFinish(xuid, snap.taskId); cb.has_value()) {
+                        invokeFinish(*cb, TeleportOutcome::CanceledDamage);
+                    }
+                    continue;
+                }
+                if (snap.cancelOnMove) {
+                    auto const   currentDim = static_cast<int32_t>(player->getDimensionId());
+                    Vec3 const   nowPos     = player->getFeetPos();
+                    double const dx         = static_cast<double>(nowPos.x) - static_cast<double>(snap.startPos.x);
+                    double const dy         = static_cast<double>(nowPos.y) - static_cast<double>(snap.startPos.y);
+                    double const dz         = static_cast<double>(nowPos.z) - static_cast<double>(snap.startPos.z);
+                    if (currentDim != snap.startDimId || (dx * dx + dy * dy + dz * dz) > tolSq) {
+                        if (auto cb = eraseTaskAndTakeFinish(xuid, snap.taskId); cb.has_value()) {
+                            invokeFinish(*cb, TeleportOutcome::CanceledMove);
+                        }
+                        continue;
+                    }
+                }
+                if (now >= snap.warmupDeadline) {
+                    bool transitioned = false;
+                    {
+                        std::lock_guard lock{engine->mMutex};
+                        auto            it = engine->mSafeTasks.find(xuid);
+                        if (it != engine->mSafeTasks.end() && it->second.taskId == snap.taskId) {
+                            it->second.phase = SafePhase::Hovering;
+                            transitioned     = true;
+                        }
+                    }
+                    if (!transitioned) {
+                        continue;
+                    }
+
+                    Location freshSourcePos{};
+                    if (!engine->enterHoverUnlocked(
+                            xuid,
+                            snap.targetDimId,
+                            snap.hoverX,
+                            snap.hoverZ,
+                            *player,
+                            freshSourcePos
+                        )) {
+                        if (auto cb = eraseTaskAndTakeFinish(xuid, snap.taskId); cb.has_value()) {
+                            invokeFinish(*cb, TeleportOutcome::Aborted);
+                        }
+                        continue;
+                    }
+
+                    std::function<void()> hoverNotify;
+                    {
+                        std::lock_guard lock{engine->mMutex};
+                        auto            it = engine->mSafeTasks.find(xuid);
+                        if (it != engine->mSafeTasks.end() && it->second.taskId == snap.taskId) {
+                            it->second.sourcePos = freshSourcePos;
+                            it->second.pollCount = 0;
+                            hoverNotify          = it->second.onHoverStart;
+                        }
+                    }
+                    if (hoverNotify) {
+                        try {
+                            hoverNotify();
+                        } catch (...) {}
+                    }
+                }
+                continue;
+            }
+
+            if (snap.phase == SafePhase::Hovering) {
+                if (doPin) {
+                    zeroPlayerMotion(*player);
+                    player->teleport(
+                        Vec3{
+                            static_cast<float>(snap.hoverX) + 0.5f,
+                            kHoverY,
+                            static_cast<float>(snap.hoverZ) + 0.5f,
+                        },
+                        DimensionType{snap.targetDimId},
+                        Vec2{snap.sourcePos.pitch, snap.sourcePos.yaw}
+                    );
+                }
+                if (doPoll) {
+                    bool chunkReady = false;
+                    if (level) {
+                        auto dim = level->getOrCreateDimension(DimensionType{snap.targetDimId}).lock();
+                        if (dim && dim->mChunkSource) {
+                            auto chunk = dim->mChunkSource->getOrLoadChunk(
+                                ChunkPos{BlockPos{snap.hoverX, 0, snap.hoverZ}},
+                                ChunkSource::LoadMode::None,
+                                true
+                            );
+                            if (chunk != nullptr && chunk->mLoadState->load() == ChunkState::Loaded
+                                && chunk->mTerrainDataState == ChunkTerrainDataState::Ready) {
+                                chunkReady = true;
+                            }
+                        }
+                    }
+
+                    int const nextPollCount = snap.pollCount + 1;
+                    if (chunkReady) {
+                        std::lock_guard lock{engine->mMutex};
+                        auto            it = engine->mSafeTasks.find(xuid);
+                        if (it != engine->mSafeTasks.end() && it->second.taskId == snap.taskId) {
+                            it->second.pollCount = nextPollCount;
+                            it->second.phase     = SafePhase::ReadyDelay;
+                        }
+                    } else if (nextPollCount >= snap.maxPollCount) {
+                        retryOrRollback(snap, *player, TeleportOutcome::Timeout);
+                    } else {
+                        std::lock_guard lock{engine->mMutex};
+                        auto            it = engine->mSafeTasks.find(xuid);
+                        if (it != engine->mSafeTasks.end() && it->second.taskId == snap.taskId) {
+                            it->second.pollCount = nextPollCount;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // SafePhase::ReadyDelay (>= 1 tick after chunk reached Loaded/Ready)
+            std::optional<Location> safeLoc;
+            if (level) {
+                auto dim = level->getOrCreateDimension(DimensionType{snap.targetDimId}).lock();
+                if (dim) {
+                    safeLoc = findSafeY(
+                        dim->getBlockSourceFromMainChunkSource(),
+                        snap.targetDimId,
+                        snap.hoverX,
+                        snap.hoverZ,
+                        snap.sourcePos.yaw,
+                        snap.sourcePos.pitch
+                    );
+                }
+            }
+            if (safeLoc.has_value()) {
+                // Publish PreTeleportEvent with saved sourcePos (never y = 3389).
+                try {
+                    PreTeleportEvent ev{xuid, snap.sourcePos, *safeLoc, snap.reason};
+                    ll::event::EventBus::getInstance().publish(ev);
+                } catch (...) {}
+
+                zeroPlayerMotion(*player);
+                player->teleport(
+                    Vec3{safeLoc->x, safeLoc->y, safeLoc->z},
+                    DimensionType{safeLoc->dimId},
+                    Vec2{safeLoc->pitch, safeLoc->yaw}
+                );
+                engine->mRepository.deleteRollback(xuid);
+
+                std::optional<std::function<void(TeleportOutcome, int)>> finishCb;
+                {
+                    std::lock_guard lock{engine->mMutex};
+                    engine->grantFallGraceLocked(xuid);
+                    if (snap.cooldownSeconds > 0 && !snap.cooldownKey.empty()) {
+                        auto const mapKey = makeCooldownMapKey(snap.cooldownOwnerXuid, snap.cooldownKey);
+                        engine->mCooldowns.insert_or_assign(
+                            mapKey,
+                            SteadyClock::now() + std::chrono::seconds{snap.cooldownSeconds}
+                        );
+                    }
+                    auto it = engine->mSafeTasks.find(xuid);
+                    if (it != engine->mSafeTasks.end() && it->second.taskId == snap.taskId) {
+                        finishCb = std::move(it->second.onFinish);
+                        engine->mSafeTasks.erase(it);
+                    }
+                }
+                if (finishCb.has_value()) {
+                    invokeFinish(*finishCb, TeleportOutcome::Success);
+                }
+                continue;
+            }
+
+            retryOrRollback(snap, *player, TeleportOutcome::NoSafePos);
+        }
+    }
+
+    engine->mSafeLoopRunning.store(false);
+}
+
+ll::coro::CoroTask<void> TeleportEngine::runRejoinRollbackCoro(
+    TeleportEngine*              engine,
+    std::shared_ptr<SharedState> state,
+    std::string                  xuid,
+    Location                     rollbackLoc
+) {
+    co_await state->cv.waitFor(ll::chrono::ticks{2}, [&state] { return state->aborted.load(); });
+    if (state->aborted.load()) {
+        co_return;
+    }
+
+    auto* player = findOnlinePlayer(xuid);
+    if (player == nullptr || player->isDead()) {
+        co_return;
+    }
+    {
+        std::lock_guard lock{engine->mMutex};
+        if (auto it = engine->mSafeTasks.find(xuid);
+            it != engine->mSafeTasks.end()
+            && (it->second.phase == SafePhase::Hovering || it->second.phase == SafePhase::ReadyDelay)) {
+            co_return;
+        }
+        engine->grantFallGraceLocked(xuid);
+    }
+
+    zeroPlayerMotion(*player);
+    player->teleport(
+        Vec3{rollbackLoc.x, rollbackLoc.y, rollbackLoc.z},
+        DimensionType{rollbackLoc.dimId},
+        Vec2{rollbackLoc.pitch, rollbackLoc.yaw}
+    );
+    engine->mRepository.deleteRollback(xuid);
+    player->sendMessage(engine->mConfig.translate("essentials.tp.rollback_rejoin", player->getLocaleCode()));
 }
 
 } // namespace sks::essentials
