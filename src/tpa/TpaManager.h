@@ -21,6 +21,13 @@ enum class TpaKind : uint8_t {
     HereToSender,
 };
 
+struct IncomingTpaInfo {
+    uint64_t    id               = 0;
+    TpaKind     kind             = TpaKind::ToTarget;
+    std::string senderName;
+    int         remainingSeconds = 0;
+};
+
 class TpaManager {
 public:
     TpaManager(EssentialsConfigManager const& config, RankBridge const& rankBridge, TeleportEngine& teleportEngine);
@@ -31,6 +38,8 @@ public:
 
     bool acceptById(std::string_view targetXuid, uint64_t requestId);
     bool denyById(std::string_view targetXuid, uint64_t requestId);
+
+    [[nodiscard]] std::vector<IncomingTpaInfo> listIncomingRequests(std::string_view targetXuid) const;
 
     void clear();
 

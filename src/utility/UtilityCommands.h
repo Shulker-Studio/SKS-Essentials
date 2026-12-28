@@ -1,11 +1,6 @@
 #pragma once
 
-#include <chrono>
-#include <cstdint>
-#include <optional>
-#include <string>
 #include <string_view>
-#include <unordered_map>
 
 class CommandOrigin;
 class CommandOutput;
@@ -16,16 +11,6 @@ namespace sks::essentials {
 class EssentialsConfigManager;
 class EssentialsRepository;
 class RankBridge;
-
-struct ItemFingerprint {
-    int         slot   = -1;
-    std::string typeName;
-    short       aux    = 0;
-    uint8_t     count  = 0;
-    std::string userDataSnbt;
-
-    [[nodiscard]] bool operator==(ItemFingerprint const&) const = default;
-};
 
 class UtilityService {
 public:
@@ -39,39 +24,23 @@ public:
 
     // /nick
     bool showOwnNick(Player& player) const;
-    bool setOwnNick(Player& player, std::string_view rawOrReset);
+    bool setOwnNick(Player& player, std::string_view rawNick);
+    bool resetOwnNick(Player& player);
     bool setOtherNick(
         CommandOrigin const& origin,
         CommandOutput&       output,
         std::string_view     targetName,
-        std::string_view     rawOrReset
+        std::string_view     rawNick
     );
+    bool resetOtherNick(CommandOrigin const& origin, CommandOutput& output, std::string_view targetName);
 
-    // /hat
-    bool hat(Player& player);
-
-    // /heal & /feed
-    bool heal(CommandOrigin const& origin, CommandOutput& output, std::optional<std::string_view> targetName);
-    bool feed(CommandOrigin const& origin, CommandOutput& output, std::optional<std::string_view> targetName);
-
-    // /trash
-    bool openTrashConfirm(Player& player);
-    bool confirmTrash(std::string_view playerXuid, ItemFingerprint const& expected);
-
-    // /suicide
+    // /suicide (/die)
     bool suicide(Player& player);
 
 private:
-    using SteadyClock = std::chrono::steady_clock;
-
-    [[nodiscard]] int  getRemainingCooldown(std::string_view xuid, std::string_view key) const;
-    void               setCooldown(std::string_view xuid, std::string_view key, int seconds);
-    static std::string makeCooldownKey(std::string_view xuid, std::string_view key);
-
-    EssentialsConfigManager const&                         mConfig;
-    EssentialsRepository&                                  mRepository;
-    RankBridge const&                                      mRankBridge;
-    std::unordered_map<std::string, SteadyClock::time_point> mCooldowns;
+    EssentialsConfigManager const& mConfig;
+    EssentialsRepository&          mRepository;
+    RankBridge const&              mRankBridge;
 };
 
 void registerUtilityCommands();

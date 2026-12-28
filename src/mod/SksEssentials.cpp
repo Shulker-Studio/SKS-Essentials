@@ -18,6 +18,7 @@
 #include "ui/EssentialsForms.h"
 #include "utility/UtilityCommands.h"
 #include "warp/WarpService.h"
+#include "waypoint/WaypointService.h"
 
 #include "ll/api/event/EventBus.h"
 #include "ll/api/mod/RegisterHelper.h"
@@ -146,8 +147,9 @@ bool SksEssentials::enable() {
     mTeleportEngine = std::make_shared<TeleportEngine>(mConfig, *mRepository);
     mTeleportEngine->start();
 
-    mHomeService = std::make_shared<HomeService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
-    mWarpService = std::make_shared<WarpService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
+    mWaypointService = std::make_shared<WaypointService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
+    mHomeService     = std::make_shared<HomeService>(*mWaypointService);
+    mWarpService     = std::make_shared<WarpService>(*mWaypointService);
     mTpaManager  = std::make_shared<TpaManager>(mConfig, mRankBridge, *mTeleportEngine);
     mBackService = std::make_shared<BackService>(mConfig, *mRepository, mRankBridge, *mTeleportEngine);
     mBackService->start();
@@ -217,6 +219,7 @@ bool SksEssentials::disable() {
     mTpaManager.reset();
     mWarpService.reset();
     mHomeService.reset();
+    mWaypointService.reset();
     mTeleportEngine.reset();
     if (mRepository) {
         mRepository->clear();

@@ -11,6 +11,7 @@
 #include "tpa/TpaManager.h"
 #include "ui/EssentialsForms.h"
 #include "warp/WarpService.h"
+#include "waypoint/WaypointService.h"
 
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
@@ -31,16 +32,44 @@
 
 namespace sks::essentials {
 
-struct NameParam {
-    std::string name;
+enum class HomeAction : int { go, del };
+struct HomeActionParam {
+    HomeAction  action{};
+    std::string target;
+};
+
+struct WaypointSetParam {
+    std::string target;
+};
+
+struct WaypointRenameParam {
+    std::string target;
+    std::string newName;
 };
 
 struct TargetPlayerParam {
     std::string player;
 };
 
-struct TpaSelectorParam {
+enum class WarpAction : int { go, del };
+struct WarpActionParam {
+    WarpAction  action{};
     std::string target;
+};
+
+enum class TpaSendAction : int { to, here };
+struct TpaSendParam {
+    TpaSendAction action{};
+    std::string   player;
+};
+
+enum class TpaReplyAction : int { accept, deny };
+struct TpaReplyParam {
+    TpaReplyAction action{};
+};
+struct TpaReplyTargetParam {
+    TpaReplyAction action{};
+    std::string    target;
 };
 
 namespace {
@@ -153,7 +182,7 @@ void registerEssentialsCommands() {
     auto& registrar = ll::command::CommandRegistrar::getServerInstance();
     auto& app       = SksEssentials::getInstance();
 
-    // /home [name]
+    // /home | /home <go|del> <target> | /home set <target> [newName] | /home list [player]
     auto& homeCmd = registrar.getOrCreateCommand(
         "home",
         app.config().translate("essentials.home.cmd.desc"),
@@ -176,25 +205,46 @@ void registerEssentialsCommands() {
         }
         openHomesForm(*player, false);
     });
-    homeCmd.overload<NameParam>().required("name").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, NameParam const& params) {
+    homeCmd.overload<HomeActionParam>().required("action").required("target").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, HomeActionParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            auto homeSvc = SksEssentials::getInstance().homeService();
+            if (!homeSvc) {
+                return;
+            }
+            if (params.action == HomeAction::go) {
+                static_cast<void>(homeSvc->teleportHome(*player, params.target));
+            } else {
+                static_cast<void>(homeSvc->deleteHome(*player, params.target));
+            }
+        }
+    );
+    homeCmd.overload<WaypointSetParam>().text("set").required("target").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
             if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
-                static_cast<void>(homeSvc->teleportHome(*player, params.name));
+                static_cast<void>(homeSvc->setHome(*player, params.target));
             }
         }
     );
-
-    // /homes
-    auto& homesCmd = registrar.getOrCreateCommand(
-        "homes",
-        app.config().translate("essentials.home.list.cmd.desc"),
-        CommandPermissionLevel::Any
+    homeCmd.overload<WaypointRenameParam>().text("set").required("target").required("newName").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
+                static_cast<void>(homeSvc->renameHome(*player, params.target, params.newName));
+            }
+        }
     );
-    homesCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
+    homeCmd.overload().text("list").execute([](CommandOrigin const& origin, CommandOutput& output) {
         auto* player = requirePlayer(origin, output);
         if (player == nullptr) {
             return;
@@ -229,7 +279,7 @@ void registerEssentialsCommands() {
             msg.push_back('\n');
             msg.append(fmt5(
                 tr("essentials.home.list.item", locale),
-                rec.name,
+                WaypointService::formatWaypointTag(rec.id, rec.name),
                 dimensionLabel(rec.location.dimId, locale),
                 std::to_string(static_cast<int>(std::lround(rec.location.x))),
                 std::to_string(static_cast<int>(std::lround(rec.location.y))),
@@ -238,7 +288,7 @@ void registerEssentialsCommands() {
         }
         output.success(msg);
     });
-    homesCmd.overload<TargetPlayerParam>().required("player").execute(
+    homeCmd.overload<TargetPlayerParam>().text("list").required("player").execute(
         [](CommandOrigin const& origin, CommandOutput& output, TargetPlayerParam const& params) {
             auto const locale = origin.getLocaleCode();
             auto const cfg    = SksEssentials::getInstance().config().get();
@@ -289,7 +339,7 @@ void registerEssentialsCommands() {
                 msg.push_back('\n');
                 msg.append(fmt5(
                     tr("essentials.home.list.item", locale),
-                    rec.name,
+                    WaypointService::formatWaypointTag(rec.id, rec.name),
                     dimensionLabel(rec.location.dimId, locale),
                     std::to_string(static_cast<int>(std::lround(rec.location.x))),
                     std::to_string(static_cast<int>(std::lround(rec.location.y))),
@@ -300,43 +350,7 @@ void registerEssentialsCommands() {
         }
     );
 
-    // /sethome <name>
-    auto& setHomeCmd = registrar.getOrCreateCommand(
-        "sethome",
-        app.config().translate("essentials.home.set.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    setHomeCmd.overload<NameParam>().required("name").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, NameParam const& params) {
-            auto* player = requirePlayer(origin, output);
-            if (player == nullptr) {
-                return;
-            }
-            if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
-                static_cast<void>(homeSvc->setHome(*player, params.name));
-            }
-        }
-    );
-
-    // /delhome <name>
-    auto& delHomeCmd = registrar.getOrCreateCommand(
-        "delhome",
-        app.config().translate("essentials.home.del.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    delHomeCmd.overload<NameParam>().required("name").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, NameParam const& params) {
-            auto* player = requirePlayer(origin, output);
-            if (player == nullptr) {
-                return;
-            }
-            if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
-                static_cast<void>(homeSvc->deleteHome(*player, params.name));
-            }
-        }
-    );
-
-    // /warp [name]
+    // /warp | /warp <go|del> <target> | /warp set <target> [newName] | /warp list
     auto& warpCmd = registrar.getOrCreateCommand(
         "warp",
         app.config().translate("essentials.warp.cmd.desc"),
@@ -359,36 +373,62 @@ void registerEssentialsCommands() {
         }
         openWarpsForm(*player, false);
     });
-    warpCmd.overload<NameParam>().required("name").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, NameParam const& params) {
+    warpCmd.overload<WarpActionParam>().required("action").required("target").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WarpActionParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            auto warpSvc = SksEssentials::getInstance().warpService();
+            if (!warpSvc) {
+                return;
+            }
+            if (params.action == WarpAction::go) {
+                static_cast<void>(warpSvc->teleportWarp(*player, params.target));
+            } else {
+                static_cast<void>(warpSvc->deleteWarp(*player, params.target));
+            }
+        }
+    );
+    warpCmd.overload<WaypointSetParam>().text("set").required("target").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
             if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
-                static_cast<void>(warpSvc->teleportWarp(*player, params.name));
+                static_cast<void>(warpSvc->setWarp(*player, params.target));
             }
         }
     );
-
-    // /warps
-    auto& warpsCmd = registrar.getOrCreateCommand(
-        "warps",
-        app.config().translate("essentials.warp.list.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    warpsCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
-        auto* player = requirePlayer(origin, output);
-        if (player == nullptr) {
-            return;
+    warpCmd.overload<WaypointRenameParam>().text("set").required("target").required("newName").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
+                static_cast<void>(warpSvc->renameWarp(*player, params.target, params.newName));
+            }
         }
-        auto const locale = player->getLocaleCode();
+    );
+    warpCmd.overload().text("list").execute([](CommandOrigin const& origin, CommandOutput& output) {
+        auto const locale = origin.getLocaleCode();
         auto const cfg    = SksEssentials::getInstance().config().get();
         if (!cfg.warp.enabled) {
             output.error(tr("essentials.common.feature_disabled", locale));
             return;
         }
-        if (!SksEssentials::getInstance().rankBridge().canListWarps(*player)) {
+        if (origin.getOriginType() == CommandOriginType::Player) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (!SksEssentials::getInstance().rankBridge().canListWarps(*player)) {
+                output.error(tr("essentials.common.no_permission", player->getLocaleCode()));
+                return;
+            }
+        } else if (origin.getPermissionsLevel() < CommandPermissionLevel::GameDirectors) {
             output.error(tr("essentials.common.no_permission", locale));
             return;
         }
@@ -406,7 +446,7 @@ void registerEssentialsCommands() {
             msg.push_back('\n');
             msg.append(fmt5(
                 tr("essentials.warp.list.item", locale),
-                rec.name,
+                WaypointService::formatWaypointTag(rec.id, rec.name),
                 dimensionLabel(rec.location.dimId, locale),
                 std::to_string(static_cast<int>(std::lround(rec.location.x))),
                 std::to_string(static_cast<int>(std::lround(rec.location.y))),
@@ -416,43 +456,7 @@ void registerEssentialsCommands() {
         output.success(msg);
     });
 
-    // /setwarp <name>
-    auto& setWarpCmd = registrar.getOrCreateCommand(
-        "setwarp",
-        app.config().translate("essentials.warp.set.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    setWarpCmd.overload<NameParam>().required("name").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, NameParam const& params) {
-            auto* player = requirePlayer(origin, output);
-            if (player == nullptr) {
-                return;
-            }
-            if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
-                static_cast<void>(warpSvc->setWarp(*player, params.name));
-            }
-        }
-    );
-
-    // /delwarp <name>
-    auto& delWarpCmd = registrar.getOrCreateCommand(
-        "delwarp",
-        app.config().translate("essentials.warp.del.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    delWarpCmd.overload<NameParam>().required("name").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, NameParam const& params) {
-            auto* player = requirePlayer(origin, output);
-            if (player == nullptr) {
-                return;
-            }
-            if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
-                static_cast<void>(warpSvc->deleteWarp(*player, params.name));
-            }
-        }
-    );
-
-    // /spawn
+    // /spawn | /spawn set
     auto& spawnCmd = registrar.getOrCreateCommand(
         "spawn",
         app.config().translate("essentials.spawn.cmd.desc"),
@@ -467,14 +471,7 @@ void registerEssentialsCommands() {
             static_cast<void>(warpSvc->teleportSpawn(*player));
         }
     });
-
-    // /setspawn
-    auto& setSpawnCmd = registrar.getOrCreateCommand(
-        "setspawn",
-        app.config().translate("essentials.spawn.set.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    setSpawnCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
+    spawnCmd.overload().text("set").execute([](CommandOrigin const& origin, CommandOutput& output) {
         auto* player = requirePlayer(origin, output);
         if (player == nullptr) {
             return;
@@ -484,95 +481,97 @@ void registerEssentialsCommands() {
         }
     });
 
-    // /tpa <player>
+    // /tpa <to|here> <player> | /tpa <accept|deny> [target] | /tpa list
     auto& tpaCmd = registrar.getOrCreateCommand(
         "tpa",
         app.config().translate("essentials.tpa.cmd.desc"),
         CommandPermissionLevel::Any
     );
-    tpaCmd.overload<TargetPlayerParam>().required("player").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, TargetPlayerParam const& params) {
+    tpaCmd.overload<TpaSendParam>().required("action").required("player").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TpaSendParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
             if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
-                static_cast<void>(tpa->sendRequest(*player, params.player, TpaKind::ToTarget));
+                auto const kind = (params.action == TpaSendAction::to) ? TpaKind::ToTarget : TpaKind::HereToSender;
+                static_cast<void>(tpa->sendRequest(*player, params.player, kind));
             }
         }
     );
-
-    // /tpahere <player>
-    auto& tpaHereCmd = registrar.getOrCreateCommand(
-        "tpahere",
-        app.config().translate("essentials.tpahere.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    tpaHereCmd.overload<TargetPlayerParam>().required("player").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, TargetPlayerParam const& params) {
+    tpaCmd.overload<TpaReplyParam>().required("action").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TpaReplyParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
-            if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
-                static_cast<void>(tpa->sendRequest(*player, params.player, TpaKind::HereToSender));
+            auto tpa = SksEssentials::getInstance().tpaManager();
+            if (!tpa) {
+                return;
+            }
+            if (params.action == TpaReplyAction::accept) {
+                static_cast<void>(tpa->acceptRequest(*player, std::nullopt));
+            } else {
+                static_cast<void>(tpa->denyRequest(*player, std::nullopt));
             }
         }
     );
-
-    // /tpaccept [target]
-    auto& tpAcceptCmd = registrar.getOrCreateCommand(
-        "tpaccept",
-        app.config().translate("essentials.tpaccept.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    tpAcceptCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
-        auto* player = requirePlayer(origin, output);
-        if (player == nullptr) {
-            return;
-        }
-        if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
-            static_cast<void>(tpa->acceptRequest(*player, std::nullopt));
-        }
-    });
-    tpAcceptCmd.overload<TpaSelectorParam>().required("target").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, TpaSelectorParam const& params) {
+    tpaCmd.overload<TpaReplyTargetParam>().required("action").required("target").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, TpaReplyTargetParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
-            if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+            auto tpa = SksEssentials::getInstance().tpaManager();
+            if (!tpa) {
+                return;
+            }
+            if (params.action == TpaReplyAction::accept) {
                 static_cast<void>(tpa->acceptRequest(*player, params.target));
-            }
-        }
-    );
-
-    // /tpdeny [target]
-    auto& tpDenyCmd = registrar.getOrCreateCommand(
-        "tpdeny",
-        app.config().translate("essentials.tpdeny.cmd.desc"),
-        CommandPermissionLevel::Any
-    );
-    tpDenyCmd.overload().execute([](CommandOrigin const& origin, CommandOutput& output) {
-        auto* player = requirePlayer(origin, output);
-        if (player == nullptr) {
-            return;
-        }
-        if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
-            static_cast<void>(tpa->denyRequest(*player, std::nullopt));
-        }
-    });
-    tpDenyCmd.overload<TpaSelectorParam>().required("target").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, TpaSelectorParam const& params) {
-            auto* player = requirePlayer(origin, output);
-            if (player == nullptr) {
-                return;
-            }
-            if (auto tpa = SksEssentials::getInstance().tpaManager(); tpa) {
+            } else {
                 static_cast<void>(tpa->denyRequest(*player, params.target));
             }
         }
     );
+    tpaCmd.overload().text("list").execute([](CommandOrigin const& origin, CommandOutput& output) {
+        auto* player = requirePlayer(origin, output);
+        if (player == nullptr) {
+            return;
+        }
+        auto const locale = player->getLocaleCode();
+        auto const cfg    = SksEssentials::getInstance().config().get();
+        if (!cfg.tpa.enabled) {
+            output.error(tr("essentials.common.feature_disabled", locale));
+            return;
+        }
+        auto const& ranks = SksEssentials::getInstance().rankBridge();
+        if (!ranks.canUseTpa(*player) && !ranks.canUseTpAccept(*player)) {
+            output.error(tr("essentials.common.no_permission", locale));
+            return;
+        }
+        auto tpa = SksEssentials::getInstance().tpaManager();
+        if (!tpa) {
+            return;
+        }
+        auto const list = tpa->listIncomingRequests(player->getXuid());
+        if (list.empty()) {
+            output.success(tr("essentials.tpa.list.empty", locale));
+            return;
+        }
+        std::string msg = fmt1(tr("essentials.tpa.list.header", locale), std::to_string(list.size()));
+        for (auto const& item : list) {
+            msg.push_back('\n');
+            auto const key = (item.kind == TpaKind::ToTarget) ? "essentials.tpa.list.item_to"
+                                                              : "essentials.tpa.list.item_here";
+            msg.append(fmt3(
+                tr(key, locale),
+                std::to_string(item.id),
+                item.senderName,
+                std::to_string(item.remainingSeconds)
+            ));
+        }
+        output.success(msg);
+    });
 
     // /back
     auto& backCmd = registrar.getOrCreateCommand(

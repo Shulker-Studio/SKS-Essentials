@@ -135,9 +135,6 @@ void sanitizeConfig(EssentialsConfig& config, ll::io::Logger& logger) {
         logger.warn("Invalid nick.maxBytes ({}); falling back to {}.", config.nick.maxBytes, kDefaultNickMaxBytes);
         config.nick.maxBytes = kDefaultNickMaxBytes;
     }
-
-    clampNonNegative(config.heal.cooldown, "heal.cooldown", logger);
-    clampNonNegative(config.feed.cooldown, "feed.cooldown", logger);
 }
 
 bool loadConfigFile(std::filesystem::path const& configPath, EssentialsConfig& outConfig, ll::io::Logger& logger) {

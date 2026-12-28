@@ -14,9 +14,10 @@ namespace sks::essentials {
 
 namespace {
 
-constexpr std::string_view kModName          = "SKS-Essentials";
-constexpr std::string_view kMigrationModule  = "sks-essentials";
-constexpr int32_t          kMigrationVersion = 1;
+constexpr std::string_view kModName           = "SKS-Essentials";
+constexpr std::string_view kMigrationModule   = "sks-essentials";
+constexpr int32_t          kMigrationVersion1 = 1;
+constexpr int32_t          kMigrationVersion2 = 2;
 
 constexpr std::string_view kMigrationSqlV1 = R"sql(
 CREATE TABLE IF NOT EXISTS sks_ess_homes (
@@ -84,6 +85,64 @@ CREATE TABLE IF NOT EXISTS sks_ess_tp_rollbacks (
 );
 )sql";
 
+constexpr std::string_view kMigrationSqlV2 = R"sql(
+CREATE TABLE IF NOT EXISTS sks_ess_waypoints (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope       INTEGER NOT NULL,
+    owner_id    TEXT    NOT NULL,
+    name        TEXT    NOT NULL,
+    is_shared   INTEGER NOT NULL DEFAULT 0,
+    description TEXT    NOT NULL DEFAULT '',
+    icon        TEXT    NOT NULL DEFAULT '',
+    dim_id      INTEGER NOT NULL,
+    x           REAL    NOT NULL,
+    y           REAL    NOT NULL,
+    z           REAL    NOT NULL,
+    yaw         REAL    NOT NULL,
+    pitch       REAL    NOT NULL,
+    created_by  TEXT    NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    UNIQUE(scope, owner_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_sks_ess_waypoints_owner ON sks_ess_waypoints(scope, owner_id);
+
+INSERT OR IGNORE INTO sks_ess_waypoints (
+    id, scope, owner_id, name, is_shared, description, icon,
+    dim_id, x, y, z, yaw, pitch, created_by, updated_at
+)
+SELECT
+    1, 1, '', 'spawn', 1, '', '',
+    dim_id, x, y, z, yaw, pitch, '', CAST(strftime('%s', 'now') AS INTEGER)
+FROM sks_ess_spawn
+WHERE id = 1;
+
+INSERT OR IGNORE INTO sks_ess_waypoints (
+    id, scope, owner_id, name, is_shared, description, icon,
+    dim_id, x, y, z, yaw, pitch, created_by, updated_at
+)
+SELECT
+    1 + ROW_NUMBER() OVER (ORDER BY updated_at ASC, name ASC),
+    1, '', name, 1, '', '',
+    dim_id, x, y, z, yaw, pitch, created_by, updated_at
+FROM sks_ess_warps
+WHERE name != 'spawn';
+
+INSERT OR IGNORE INTO sks_ess_waypoints (
+    id, scope, owner_id, name, is_shared, description, icon,
+    dim_id, x, y, z, yaw, pitch, created_by, updated_at
+)
+SELECT
+    MAX(999, COALESCE((SELECT MAX(id) FROM sks_ess_waypoints), 999))
+        + ROW_NUMBER() OVER (ORDER BY updated_at ASC, xuid ASC, name ASC),
+    0, xuid, name, 0, '', '',
+    dim_id, x, y, z, yaw, pitch, xuid, updated_at
+FROM sks_ess_homes;
+
+DROP TABLE IF EXISTS sks_ess_spawn;
+DROP TABLE IF EXISTS sks_ess_warps;
+DROP TABLE IF EXISTS sks_ess_homes;
+)sql";
+
 int64_t readInt64(sks::core::DbValue const& value, int64_t fallback = 0) {
     if (auto const* i = std::get_if<int64_t>(&value); i != nullptr) {
         return *i;
@@ -126,6 +185,54 @@ Location readLocation(sks::core::DbRow const& row, size_t offset) {
     };
 }
 
+void persistInsertWaypoint(WaypointRecord const& rec) {
+    std::vector<sks::core::DbValue> params{
+        rec.id,
+        static_cast<int64_t>(rec.scope),
+        rec.ownerId,
+        rec.name,
+        static_cast<int64_t>(rec.isShared ? 1 : 0),
+        rec.description,
+        rec.icon,
+        static_cast<int64_t>(rec.location.dimId),
+        static_cast<double>(rec.location.x),
+        static_cast<double>(rec.location.y),
+        static_cast<double>(rec.location.z),
+        static_cast<double>(rec.location.yaw),
+        static_cast<double>(rec.location.pitch),
+        rec.createdBy,
+        rec.updatedAt,
+    };
+    sks::core::db().executeAsync(
+        kModName,
+        "INSERT INTO sks_ess_waypoints "
+        "(id, scope, owner_id, name, is_shared, description, icon, "
+        "dim_id, x, y, z, yaw, pitch, created_by, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+        std::move(params)
+    );
+}
+
+void persistUpdateWaypointLocation(int64_t id, Location const& loc, int64_t updatedAt) {
+    std::vector<sks::core::DbValue> params{
+        static_cast<int64_t>(loc.dimId),
+        static_cast<double>(loc.x),
+        static_cast<double>(loc.y),
+        static_cast<double>(loc.z),
+        static_cast<double>(loc.yaw),
+        static_cast<double>(loc.pitch),
+        updatedAt,
+        id,
+    };
+    sks::core::db().executeAsync(
+        kModName,
+        "UPDATE sks_ess_waypoints "
+        "SET dim_id = ?, x = ?, y = ?, z = ?, yaw = ?, pitch = ?, updated_at = ? "
+        "WHERE id = ?;",
+        std::move(params)
+    );
+}
+
 } // namespace
 
 int64_t EssentialsRepository::nowUnixSeconds() {
@@ -135,23 +242,28 @@ int64_t EssentialsRepository::nowUnixSeconds() {
 
 ll::Expected<> EssentialsRepository::initialize() {
     auto& db = sks::core::db();
-    if (auto mig = db.runMigration(kMigrationModule, kMigrationVersion, kMigrationSqlV1); !mig) {
-        return ll::makeStringError("failed to run SKS-Essentials migration: " + mig.error().message());
+    if (auto mig1 = db.runMigration(kMigrationModule, kMigrationVersion1, kMigrationSqlV1); !mig1) {
+        return ll::makeStringError("failed to run SKS-Essentials migration v1: " + mig1.error().message());
+    }
+    if (auto mig2 = db.runMigration(kMigrationModule, kMigrationVersion2, kMigrationSqlV2); !mig2) {
+        return ll::makeStringError("failed to run SKS-Essentials migration v2: " + mig2.error().message());
     }
 
-    auto homesRes = db.query("SELECT xuid, name, dim_id, x, y, z, yaw, pitch, updated_at FROM sks_ess_homes;");
-    if (!homesRes) {
-        return ll::makeStringError("failed to preload sks_ess_homes: " + homesRes.error().message());
+    auto waypointsRes = db.query(
+        "SELECT id, scope, owner_id, name, is_shared, description, icon, "
+        "dim_id, x, y, z, yaw, pitch, created_by, updated_at FROM sks_ess_waypoints;"
+    );
+    if (!waypointsRes) {
+        return ll::makeStringError("failed to preload sks_ess_waypoints: " + waypointsRes.error().message());
     }
 
-    auto warpsRes = db.query("SELECT name, dim_id, x, y, z, yaw, pitch, created_by, updated_at FROM sks_ess_warps;");
-    if (!warpsRes) {
-        return ll::makeStringError("failed to preload sks_ess_warps: " + warpsRes.error().message());
+    auto seqRes = db.query("SELECT seq FROM sqlite_sequence WHERE name = 'sks_ess_waypoints';");
+    if (!seqRes) {
+        return ll::makeStringError("failed to read sqlite_sequence: " + seqRes.error().message());
     }
-
-    auto spawnRes = db.query("SELECT dim_id, x, y, z, yaw, pitch FROM sks_ess_spawn WHERE id = 1;");
-    if (!spawnRes) {
-        return ll::makeStringError("failed to preload sks_ess_spawn: " + spawnRes.error().message());
+    int64_t sqliteSeq = 0;
+    if (!seqRes->empty() && !(*seqRes)[0].empty()) {
+        sqliteSeq = readInt64((*seqRes)[0][0], 0);
     }
 
     auto nicksRes = db.query("SELECT xuid, nick, updated_at FROM sks_ess_nicks;");
@@ -169,42 +281,49 @@ ll::Expected<> EssentialsRepository::initialize() {
         return ll::makeStringError("failed to preload sks_ess_tp_rollbacks: " + rollbacksRes.error().message());
     }
 
-    std::unordered_map<std::string, std::unordered_map<std::string, HomeRecord>> homes;
-    for (auto const& row : *homesRes) {
-        if (row.size() < 9) {
+    std::unordered_map<int64_t, WaypointRecord>                             byId;
+    std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> personalNameToId;
+    std::unordered_map<std::string, int64_t>                                serverNameToId;
+    int64_t                                                                 maxIdIn2To999    = 1;
+    int64_t                                                                 maxIdAtLeast1000 = kFirstPlayerWaypointId - 1;
+
+    for (auto const& row : *waypointsRes) {
+        if (row.size() < 15) {
             continue;
         }
-        HomeRecord rec{
-            .xuid      = readString(row[0]),
-            .name      = readString(row[1]),
-            .location  = readLocation(row, 2),
-            .updatedAt = readInt64(row[8]),
+        WaypointRecord rec{
+            .id          = readInt64(row[0]),
+            .scope       = static_cast<WaypointScope>(readInt64(row[1])),
+            .ownerId     = readString(row[2]),
+            .name        = readString(row[3]),
+            .isShared    = readInt64(row[4]) != 0,
+            .description = readString(row[5]),
+            .icon        = readString(row[6]),
+            .location    = readLocation(row, 7),
+            .createdBy   = readString(row[13]),
+            .updatedAt   = readInt64(row[14]),
         };
-        if (!rec.xuid.empty() && !rec.name.empty()) {
-            homes[rec.xuid].insert_or_assign(rec.name, std::move(rec));
-        }
-    }
-
-    std::unordered_map<std::string, WarpRecord> warps;
-    for (auto const& row : *warpsRes) {
-        if (row.size() < 9) {
+        if (rec.id <= 0 || rec.name.empty()) {
             continue;
         }
-        WarpRecord rec{
-            .name      = readString(row[0]),
-            .location  = readLocation(row, 1),
-            .createdBy = readString(row[7]),
-            .updatedAt = readInt64(row[8]),
-        };
-        if (!rec.name.empty()) {
-            warps.insert_or_assign(rec.name, std::move(rec));
+        if (rec.id >= kFirstServerWaypointId && rec.id <= kLastServerWaypointId && rec.id > maxIdIn2To999) {
+            maxIdIn2To999 = rec.id;
         }
+        if (rec.id >= kFirstPlayerWaypointId && rec.id > maxIdAtLeast1000) {
+            maxIdAtLeast1000 = rec.id;
+        }
+
+        if (rec.scope == WaypointScope::Personal && !rec.ownerId.empty()) {
+            personalNameToId[rec.ownerId].insert_or_assign(rec.name, rec.id);
+        } else if (rec.scope == WaypointScope::Server) {
+            serverNameToId.insert_or_assign(rec.name, rec.id);
+        }
+        byId.insert_or_assign(rec.id, std::move(rec));
     }
 
-    std::optional<Location> spawn;
-    if (!spawnRes->empty() && (*spawnRes)[0].size() >= 6) {
-        spawn = readLocation((*spawnRes)[0], 0);
-    }
+    int64_t const nextServerId = std::max<int64_t>(kFirstServerWaypointId, maxIdIn2To999 + 1);
+    int64_t const nextPlayerId =
+        std::max({kFirstPlayerWaypointId, maxIdAtLeast1000 + 1, sqliteSeq + 1});
 
     std::unordered_map<std::string, NickRecord> nicks;
     for (auto const& row : *nicksRes) {
@@ -254,194 +373,354 @@ ll::Expected<> EssentialsRepository::initialize() {
 
     {
         std::unique_lock lock{mMutex};
-        mHomes     = std::move(homes);
-        mWarps     = std::move(warps);
-        mSpawn     = std::move(spawn);
-        mNicks     = std::move(nicks);
-        mBack      = std::move(back);
-        mRollbacks = std::move(rollbacks);
+        mById                 = std::move(byId);
+        mPersonalNameToId     = std::move(personalNameToId);
+        mServerNameToId       = std::move(serverNameToId);
+        mNextServerWaypointId = nextServerId;
+        mNextPlayerWaypointId = nextPlayerId;
+        mNicks                = std::move(nicks);
+        mBack                 = std::move(back);
+        mRollbacks            = std::move(rollbacks);
     }
     return {};
 }
 
 void EssentialsRepository::clear() {
     std::unique_lock lock{mMutex};
-    mHomes.clear();
-    mWarps.clear();
-    mSpawn.reset();
+    mById.clear();
+    mPersonalNameToId.clear();
+    mServerNameToId.clear();
+    mNextServerWaypointId = kFirstServerWaypointId;
+    mNextPlayerWaypointId = kFirstPlayerWaypointId;
     mNicks.clear();
     mBack.clear();
     mRollbacks.clear();
 }
 
-std::vector<HomeRecord> EssentialsRepository::listHomes(std::string_view xuid) const {
-    std::vector<HomeRecord> out;
+std::optional<WaypointRecord> EssentialsRepository::getWaypointById(int64_t id) const {
+    std::shared_lock lock{mMutex};
+    auto             it = mById.find(id);
+    if (it == mById.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::vector<WaypointRecord> EssentialsRepository::listPersonalWaypoints(std::string_view ownerXuid) const {
+    std::vector<WaypointRecord> out;
     {
         std::shared_lock lock{mMutex};
-        auto             it = mHomes.find(std::string{xuid});
-        if (it == mHomes.end()) {
+        auto             pit = mPersonalNameToId.find(std::string{ownerXuid});
+        if (pit == mPersonalNameToId.end()) {
             return out;
         }
-        out.reserve(it->second.size());
-        for (auto const& [_, rec] : it->second) {
-            out.push_back(rec);
+        out.reserve(pit->second.size());
+        for (auto const& [_, id] : pit->second) {
+            if (auto wit = mById.find(id); wit != mById.end()) {
+                out.push_back(wit->second);
+            }
         }
     }
-    std::sort(out.begin(), out.end(), [](HomeRecord const& a, HomeRecord const& b) { return a.name < b.name; });
+    std::sort(out.begin(), out.end(), [](WaypointRecord const& a, WaypointRecord const& b) { return a.id < b.id; });
     return out;
 }
 
-std::optional<HomeRecord> EssentialsRepository::getHome(std::string_view xuid, std::string_view name) const {
+std::optional<WaypointRecord>
+EssentialsRepository::getPersonalWaypoint(std::string_view ownerXuid, std::string_view name) const {
     std::shared_lock lock{mMutex};
-    auto             pit = mHomes.find(std::string{xuid});
-    if (pit == mHomes.end()) {
+    auto             pit = mPersonalNameToId.find(std::string{ownerXuid});
+    if (pit == mPersonalNameToId.end()) {
         return std::nullopt;
     }
     auto hit = pit->second.find(std::string{name});
     if (hit == pit->second.end()) {
         return std::nullopt;
     }
-    return hit->second;
+    auto wit = mById.find(hit->second);
+    if (wit == mById.end()) {
+        return std::nullopt;
+    }
+    return wit->second;
 }
 
-int EssentialsRepository::getHomeCount(std::string_view xuid) const {
+int EssentialsRepository::getPersonalWaypointCount(std::string_view ownerXuid) const {
     std::shared_lock lock{mMutex};
-    auto             it = mHomes.find(std::string{xuid});
-    if (it == mHomes.end()) {
+    auto             pit = mPersonalNameToId.find(std::string{ownerXuid});
+    if (pit == mPersonalNameToId.end()) {
         return 0;
     }
-    return static_cast<int>(it->second.size());
+    return static_cast<int>(pit->second.size());
 }
 
-bool EssentialsRepository::upsertHome(HomeRecord record) {
-    if (record.updatedAt == 0) {
-        record.updatedAt = nowUnixSeconds();
+WaypointUpsertResult EssentialsRepository::upsertPersonalWaypoint(
+    std::string_view ownerXuid,
+    std::string_view name,
+    Location         location,
+    int64_t          updatedAt
+) {
+    if (updatedAt == 0) {
+        updatedAt = nowUnixSeconds();
     }
 
-    bool overwritten = false;
+    WaypointUpsertResult result{};
     {
         std::unique_lock lock{mMutex};
-        auto&            playerHomes = mHomes[record.xuid];
-        overwritten                  = playerHomes.contains(record.name);
-        playerHomes.insert_or_assign(record.name, record);
+        auto&            nameMap = mPersonalNameToId[std::string{ownerXuid}];
+        if (auto it = nameMap.find(std::string{name}); it != nameMap.end()) {
+            if (auto wit = mById.find(it->second); wit != mById.end()) {
+                wit->second.location  = location;
+                wit->second.updatedAt = updatedAt;
+                result.record         = wit->second;
+                result.updatedExisting = true;
+            }
+        }
+        if (!result.updatedExisting) {
+            int64_t const  newId = mNextPlayerWaypointId++;
+            WaypointRecord rec{
+                .id          = newId,
+                .scope       = WaypointScope::Personal,
+                .ownerId     = std::string{ownerXuid},
+                .name        = std::string{name},
+                .isShared    = false,
+                .description = {},
+                .icon        = {},
+                .location    = location,
+                .createdBy   = std::string{ownerXuid},
+                .updatedAt   = updatedAt,
+            };
+            nameMap.insert_or_assign(rec.name, newId);
+            mById.insert_or_assign(newId, rec);
+            result.record          = std::move(rec);
+            result.updatedExisting = false;
+        }
     }
 
-    std::vector<sks::core::DbValue> params{
-        record.xuid,
-        record.name,
-        static_cast<int64_t>(record.location.dimId),
-        static_cast<double>(record.location.x),
-        static_cast<double>(record.location.y),
-        static_cast<double>(record.location.z),
-        static_cast<double>(record.location.yaw),
-        static_cast<double>(record.location.pitch),
-        record.updatedAt,
-    };
-    sks::core::db().executeAsync(
-        kModName,
-        "INSERT OR REPLACE INTO sks_ess_homes (xuid, name, dim_id, x, y, z, yaw, pitch, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-        std::move(params)
-    );
-    return overwritten;
+    if (result.updatedExisting) {
+        persistUpdateWaypointLocation(result.record.id, result.record.location, result.record.updatedAt);
+    } else {
+        persistInsertWaypoint(result.record);
+    }
+    return result;
 }
 
-bool EssentialsRepository::deleteHome(std::string_view xuid, std::string_view name) {
-    bool erased = false;
+std::vector<WaypointRecord> EssentialsRepository::listServerWaypoints() const {
+    std::vector<WaypointRecord> out;
     {
-        std::unique_lock lock{mMutex};
-        auto             pit = mHomes.find(std::string{xuid});
-        if (pit != mHomes.end()) {
-            erased = pit->second.erase(std::string{name}) > 0;
-            if (pit->second.empty()) {
-                mHomes.erase(pit);
+        std::shared_lock lock{mMutex};
+        out.reserve(mServerNameToId.size());
+        for (auto const& [_, id] : mServerNameToId) {
+            if (auto wit = mById.find(id); wit != mById.end()) {
+                out.push_back(wit->second);
             }
         }
     }
-    if (!erased) {
-        return false;
-    }
-
-    std::vector<sks::core::DbValue> params{std::string{xuid}, std::string{name}};
-    sks::core::db().executeAsync(kModName, "DELETE FROM sks_ess_homes WHERE xuid = ? AND name = ?;", std::move(params));
-    return true;
-}
-
-std::vector<WarpRecord> EssentialsRepository::listWarps() const {
-    std::vector<WarpRecord> out;
-    {
-        std::shared_lock lock{mMutex};
-        out.reserve(mWarps.size());
-        for (auto const& [_, rec] : mWarps) {
-            out.push_back(rec);
-        }
-    }
-    std::sort(out.begin(), out.end(), [](WarpRecord const& a, WarpRecord const& b) { return a.name < b.name; });
+    std::sort(out.begin(), out.end(), [](WaypointRecord const& a, WaypointRecord const& b) { return a.id < b.id; });
     return out;
 }
 
-std::optional<WarpRecord> EssentialsRepository::getWarp(std::string_view name) const {
+std::optional<WaypointRecord> EssentialsRepository::getServerWaypoint(std::string_view name) const {
     std::shared_lock lock{mMutex};
-    auto             it = mWarps.find(std::string{name});
-    if (it == mWarps.end()) {
+    auto             it = mServerNameToId.find(std::string{name});
+    if (it == mServerNameToId.end()) {
+        return std::nullopt;
+    }
+    auto wit = mById.find(it->second);
+    if (wit == mById.end()) {
+        return std::nullopt;
+    }
+    return wit->second;
+}
+
+WaypointUpsertResult EssentialsRepository::upsertServerWaypoint(
+    std::string_view name,
+    Location         location,
+    std::string_view createdBy,
+    int64_t          updatedAt
+) {
+    if (updatedAt == 0) {
+        updatedAt = nowUnixSeconds();
+    }
+
+    WaypointUpsertResult result{};
+    {
+        std::unique_lock lock{mMutex};
+        if (auto it = mServerNameToId.find(std::string{name}); it != mServerNameToId.end()) {
+            if (auto wit = mById.find(it->second); wit != mById.end()) {
+                wit->second.location  = location;
+                wit->second.updatedAt = updatedAt;
+                result.record         = wit->second;
+                result.updatedExisting = true;
+            }
+        }
+        if (!result.updatedExisting) {
+            int64_t const newId = (mNextServerWaypointId <= kLastServerWaypointId) ? mNextServerWaypointId++
+                                                                                    : mNextPlayerWaypointId++;
+            WaypointRecord rec{
+                .id          = newId,
+                .scope       = WaypointScope::Server,
+                .ownerId     = {},
+                .name        = std::string{name},
+                .isShared    = true,
+                .description = {},
+                .icon        = {},
+                .location    = location,
+                .createdBy   = std::string{createdBy},
+                .updatedAt   = updatedAt,
+            };
+            mServerNameToId.insert_or_assign(rec.name, newId);
+            mById.insert_or_assign(newId, rec);
+            result.record          = std::move(rec);
+            result.updatedExisting = false;
+        }
+    }
+
+    if (result.updatedExisting) {
+        persistUpdateWaypointLocation(result.record.id, result.record.location, result.record.updatedAt);
+    } else {
+        persistInsertWaypoint(result.record);
+    }
+    return result;
+}
+
+std::optional<WaypointRecord>
+EssentialsRepository::updateWaypointLocationById(int64_t id, Location location, int64_t updatedAt) {
+    if (updatedAt == 0) {
+        updatedAt = nowUnixSeconds();
+    }
+
+    std::optional<WaypointRecord> updated;
+    {
+        std::unique_lock lock{mMutex};
+        auto             it = mById.find(id);
+        if (it == mById.end()) {
+            return std::nullopt;
+        }
+        it->second.location  = location;
+        it->second.updatedAt = updatedAt;
+        updated              = it->second;
+    }
+
+    persistUpdateWaypointLocation(updated->id, updated->location, updated->updatedAt);
+    return updated;
+}
+
+WaypointRenameResult
+EssentialsRepository::renameWaypointById(int64_t id, std::string_view newName, int64_t updatedAt) {
+    if (updatedAt == 0) {
+        updatedAt = nowUnixSeconds();
+    }
+
+    WaypointRenameResult result{};
+    bool                 needsPersist = false;
+    {
+        std::unique_lock lock{mMutex};
+        auto             it = mById.find(id);
+        if (it == mById.end()) {
+            return result;
+        }
+        auto& rec = it->second;
+        if (rec.name == newName) {
+            result.status  = WaypointRenameStatus::Ok;
+            result.record  = rec;
+            result.oldName = rec.name;
+            return result;
+        }
+
+        if (rec.scope == WaypointScope::Personal) {
+            auto& nameMap = mPersonalNameToId[rec.ownerId];
+            if (nameMap.contains(std::string{newName})) {
+                result.status = WaypointRenameStatus::DuplicateName;
+                return result;
+            }
+            nameMap.erase(rec.name);
+            nameMap.insert_or_assign(std::string{newName}, id);
+        } else if (rec.scope == WaypointScope::Server) {
+            if (mServerNameToId.contains(std::string{newName})) {
+                result.status = WaypointRenameStatus::DuplicateName;
+                return result;
+            }
+            mServerNameToId.erase(rec.name);
+            mServerNameToId.insert_or_assign(std::string{newName}, id);
+        } else {
+            return result;
+        }
+
+        result.oldName = std::move(rec.name);
+        rec.name       = std::string{newName};
+        rec.updatedAt  = updatedAt;
+        result.status  = WaypointRenameStatus::Ok;
+        result.record  = rec;
+        needsPersist   = true;
+    }
+
+    if (needsPersist) {
+        std::vector<sks::core::DbValue> params{result.record.name, result.record.updatedAt, result.record.id};
+        sks::core::db().executeAsync(
+            kModName,
+            "UPDATE sks_ess_waypoints SET name = ?, updated_at = ? WHERE id = ?;",
+            std::move(params)
+        );
+    }
+    return result;
+}
+
+std::optional<WaypointRecord> EssentialsRepository::deleteWaypointById(int64_t id) {
+    std::optional<WaypointRecord> removed;
+    {
+        std::unique_lock lock{mMutex};
+        auto             it = mById.find(id);
+        if (it == mById.end()) {
+            return std::nullopt;
+        }
+        removed = it->second;
+        if (removed->scope == WaypointScope::Personal) {
+            if (auto pit = mPersonalNameToId.find(removed->ownerId); pit != mPersonalNameToId.end()) {
+                pit->second.erase(removed->name);
+                if (pit->second.empty()) {
+                    mPersonalNameToId.erase(pit);
+                }
+            }
+        } else if (removed->scope == WaypointScope::Server) {
+            mServerNameToId.erase(removed->name);
+        }
+        mById.erase(it);
+    }
+
+    std::vector<sks::core::DbValue> params{removed->id};
+    sks::core::db().executeAsync(kModName, "DELETE FROM sks_ess_waypoints WHERE id = ?;", std::move(params));
+    return removed;
+}
+
+std::optional<WaypointRecord> EssentialsRepository::getSpawnWaypoint() const {
+    std::shared_lock lock{mMutex};
+    auto             it = mById.find(kSpawnWaypointId);
+    if (it == mById.end() || it->second.scope != WaypointScope::Server) {
         return std::nullopt;
     }
     return it->second;
 }
 
-void EssentialsRepository::upsertWarp(WarpRecord record) {
-    if (record.updatedAt == 0) {
-        record.updatedAt = nowUnixSeconds();
+void EssentialsRepository::setSpawnWaypoint(Location location, std::string_view createdBy, int64_t updatedAt) {
+    if (updatedAt == 0) {
+        updatedAt = nowUnixSeconds();
     }
 
-    {
-        std::unique_lock lock{mMutex};
-        mWarps.insert_or_assign(record.name, record);
-    }
-
-    std::vector<sks::core::DbValue> params{
-        record.name,
-        static_cast<int64_t>(record.location.dimId),
-        static_cast<double>(record.location.x),
-        static_cast<double>(record.location.y),
-        static_cast<double>(record.location.z),
-        static_cast<double>(record.location.yaw),
-        static_cast<double>(record.location.pitch),
-        record.createdBy,
-        record.updatedAt,
+    WaypointRecord rec{
+        .id          = kSpawnWaypointId,
+        .scope       = WaypointScope::Server,
+        .ownerId     = {},
+        .name        = "spawn",
+        .isShared    = true,
+        .description = {},
+        .icon        = {},
+        .location    = location,
+        .createdBy   = std::string{createdBy},
+        .updatedAt   = updatedAt,
     };
-    sks::core::db().executeAsync(
-        kModName,
-        "INSERT OR REPLACE INTO sks_ess_warps (name, dim_id, x, y, z, yaw, pitch, created_by, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-        std::move(params)
-    );
-}
-
-bool EssentialsRepository::deleteWarp(std::string_view name) {
-    bool erased = false;
     {
         std::unique_lock lock{mMutex};
-        erased = mWarps.erase(std::string{name}) > 0;
-    }
-    if (!erased) {
-        return false;
-    }
-
-    std::vector<sks::core::DbValue> params{std::string{name}};
-    sks::core::db().executeAsync(kModName, "DELETE FROM sks_ess_warps WHERE name = ?;", std::move(params));
-    return true;
-}
-
-std::optional<Location> EssentialsRepository::getSpawn() const {
-    std::shared_lock lock{mMutex};
-    return mSpawn;
-}
-
-void EssentialsRepository::setSpawn(Location location) {
-    {
-        std::unique_lock lock{mMutex};
-        mSpawn = location;
+        mById.insert_or_assign(kSpawnWaypointId, rec);
+        mServerNameToId.insert_or_assign("spawn", kSpawnWaypointId);
     }
 
     std::vector<sks::core::DbValue> params{
@@ -451,10 +730,20 @@ void EssentialsRepository::setSpawn(Location location) {
         static_cast<double>(location.z),
         static_cast<double>(location.yaw),
         static_cast<double>(location.pitch),
+        std::string{createdBy},
+        updatedAt,
     };
     sks::core::db().executeAsync(
         kModName,
-        "INSERT OR REPLACE INTO sks_ess_spawn (id, dim_id, x, y, z, yaw, pitch) VALUES (1, ?, ?, ?, ?, ?, ?);",
+        "INSERT INTO sks_ess_waypoints "
+        "(id, scope, owner_id, name, is_shared, description, icon, "
+        "dim_id, x, y, z, yaw, pitch, created_by, updated_at) "
+        "VALUES (1, 1, '', 'spawn', 1, '', '', ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "scope = 1, owner_id = '', name = 'spawn', is_shared = 1, "
+        "dim_id = excluded.dim_id, x = excluded.x, y = excluded.y, z = excluded.z, "
+        "yaw = excluded.yaw, pitch = excluded.pitch, "
+        "created_by = excluded.created_by, updated_at = excluded.updated_at;",
         std::move(params)
     );
 }

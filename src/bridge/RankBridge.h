@@ -86,14 +86,6 @@ public:
 
     [[nodiscard]] bool canUseNick(Player const& player) const;
     [[nodiscard]] bool canUseNickOthers(Player const& player) const;
-    [[nodiscard]] bool canUseHat(Player const& player) const;
-    [[nodiscard]] bool canUseHeal(Player const& player) const;
-    [[nodiscard]] bool canUseHealOthers(Player const& player) const;
-    [[nodiscard]] int  getHealCooldown(std::string_view xuid) const;
-    [[nodiscard]] bool canUseFeed(Player const& player) const;
-    [[nodiscard]] bool canUseFeedOthers(Player const& player) const;
-    [[nodiscard]] int  getFeedCooldown(std::string_view xuid) const;
-    [[nodiscard]] bool canUseTrash(Player const& player) const;
     [[nodiscard]] bool canUseSuicide(Player const& player) const;
 
     [[nodiscard]] bool canBypassCooldown(Player const& player) const;

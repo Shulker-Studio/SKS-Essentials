@@ -19,6 +19,7 @@
 
 #include "fmt/format.h"
 
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <string_view>
@@ -63,15 +64,38 @@ std::string dimensionLabel(int32_t dimId, std::string_view locale) {
     }
 }
 
-std::string formatCoordButton(std::string const& name, Location const& loc, std::string_view locale) {
+std::string formatCoordButton(int64_t id, std::string const& name, Location const& loc, std::string_view locale) {
     return fmt::format(
-        "{}\n§7{} ({}, {}, {})",
+        "[#{}] {}\n§7{} ({}, {}, {})",
+        id,
         name,
         dimensionLabel(loc.dimId, locale),
         static_cast<int>(std::lround(loc.x)),
         static_cast<int>(std::lround(loc.y)),
         static_cast<int>(std::lround(loc.z))
     );
+}
+
+bool isResetKeyword(std::string_view raw) {
+    size_t start = 0;
+    while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) {
+        --end;
+    }
+    auto const trimmed = raw.substr(start, end - start);
+    constexpr std::string_view kReset = "reset";
+    if (trimmed.size() != kReset.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < kReset.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(trimmed[i])) != kReset[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void pushMainNav(std::string_view xuid) {
@@ -155,7 +179,11 @@ void openNickForm(Player& player) {
             return;
         }
         if (auto util = SksEssentials::getInstance().utilityService(); util) {
-            static_cast<void>(util->setOwnNick(p, *nick));
+            if (isResetKeyword(*nick)) {
+                static_cast<void>(util->resetOwnNick(p));
+            } else {
+                static_cast<void>(util->setOwnNick(p, *nick));
+            }
         }
     });
 }
@@ -229,22 +257,6 @@ void openEssentialsMainMenu(Player& player) {
     if (cfg.nick.enabled && ranks.canUseNick(player)) {
         form.addItem(tr("essentials.ui.btn.nick", locale), [](Player& p) { openNickForm(p); });
     }
-    if (cfg.hat.enabled && ranks.canUseHat(player)) {
-        form.addItem(tr("essentials.ui.btn.hat", locale), [](Player& p) {
-            sks::core::uiHub().clearNav(p.getXuid());
-            if (auto util = SksEssentials::getInstance().utilityService(); util) {
-                static_cast<void>(util->hat(p));
-            }
-        });
-    }
-    if (cfg.trash.enabled && ranks.canUseTrash(player)) {
-        form.addItem(tr("essentials.ui.btn.trash", locale), [](Player& p) {
-            sks::core::uiHub().clearNav(p.getXuid());
-            if (auto util = SksEssentials::getInstance().utilityService(); util) {
-                static_cast<void>(util->openTrashConfirm(p));
-            }
-        });
-    }
 
     form.sendTo(player);
 }
@@ -280,11 +292,11 @@ void openHomesForm(Player& player, bool showBack) {
         .setShowBack(showBack);
 
     for (auto const& rec : homes) {
-        std::string homeName = rec.name;
-        form.addItem(formatCoordButton(rec.name, rec.location, locale), [homeName = std::move(homeName)](Player& p) {
+        int64_t const waypointId = rec.id;
+        form.addItem(formatCoordButton(rec.id, rec.name, rec.location, locale), [waypointId](Player& p) {
             sks::core::uiHub().clearNav(p.getXuid());
             if (auto svc = SksEssentials::getInstance().homeService(); svc) {
-                static_cast<void>(svc->teleportHome(p, homeName));
+                static_cast<void>(svc->teleportHomeById(p, waypointId));
             }
         });
     }
@@ -317,11 +329,11 @@ void openWarpsForm(Player& player, bool showBack) {
         .setShowBack(showBack);
 
     for (auto const& rec : warps) {
-        std::string warpName = rec.name;
-        form.addItem(formatCoordButton(rec.name, rec.location, locale), [warpName = std::move(warpName)](Player& p) {
+        int64_t const waypointId = rec.id;
+        form.addItem(formatCoordButton(rec.id, rec.name, rec.location, locale), [waypointId](Player& p) {
             sks::core::uiHub().clearNav(p.getXuid());
             if (auto svc = SksEssentials::getInstance().warpService(); svc) {
-                static_cast<void>(svc->teleportWarp(p, warpName));
+                static_cast<void>(svc->teleportWarpById(p, waypointId));
             }
         });
     }

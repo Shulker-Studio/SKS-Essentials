@@ -14,18 +14,40 @@
 
 namespace sks::essentials {
 
-struct HomeRecord {
-    std::string xuid;
-    std::string name;
-    Location    location;
-    int64_t     updatedAt = 0;
+enum class WaypointScope : int32_t {
+    Personal = 0,
+    Server   = 1,
+    Team     = 2, // v0.2.0 reserved
 };
 
-struct WarpRecord {
-    std::string name;
-    Location    location;
-    std::string createdBy;
-    int64_t     updatedAt = 0;
+struct WaypointRecord {
+    int64_t       id        = 0;
+    WaypointScope scope     = WaypointScope::Personal;
+    std::string   ownerId;
+    std::string   name;
+    bool          isShared  = false;
+    std::string   description;
+    std::string   icon;
+    Location      location;
+    std::string   createdBy;
+    int64_t       updatedAt = 0;
+};
+
+struct WaypointUpsertResult {
+    WaypointRecord record;
+    bool           updatedExisting = false;
+};
+
+enum class WaypointRenameStatus : uint8_t {
+    Ok = 0,
+    NotFound,
+    DuplicateName,
+};
+
+struct WaypointRenameResult {
+    WaypointRenameStatus status = WaypointRenameStatus::NotFound;
+    WaypointRecord       record;
+    std::string          oldName;
 };
 
 struct NickRecord {
@@ -49,6 +71,11 @@ struct RollbackRecord {
 
 class EssentialsRepository {
 public:
+    static constexpr int64_t kSpawnWaypointId       = 1;
+    static constexpr int64_t kFirstServerWaypointId = 2;
+    static constexpr int64_t kLastServerWaypointId  = 999;
+    static constexpr int64_t kFirstPlayerWaypointId = 1000;
+
     EssentialsRepository()  = default;
     ~EssentialsRepository() = default;
 
@@ -60,34 +87,45 @@ public:
     ll::Expected<> initialize();
     void           clear();
 
-    // Homes
-    [[nodiscard]] std::vector<HomeRecord>   listHomes(std::string_view xuid) const;
-    [[nodiscard]] std::optional<HomeRecord> getHome(std::string_view xuid, std::string_view name) const;
-    [[nodiscard]] int                       getHomeCount(std::string_view xuid) const;
-    bool                                    upsertHome(HomeRecord record); // returns true if overwritten
-    bool                                    deleteHome(std::string_view xuid, std::string_view name);
+    // Unified waypoints
+    [[nodiscard]] std::optional<WaypointRecord> getWaypointById(int64_t id) const;
+    [[nodiscard]] std::vector<WaypointRecord>   listPersonalWaypoints(std::string_view ownerXuid) const;
+    [[nodiscard]] std::optional<WaypointRecord> getPersonalWaypoint(
+        std::string_view ownerXuid,
+        std::string_view name
+    ) const;
+    [[nodiscard]] int getPersonalWaypointCount(std::string_view ownerXuid) const;
+    WaypointUpsertResult
+    upsertPersonalWaypoint(std::string_view ownerXuid, std::string_view name, Location location, int64_t updatedAt = 0);
 
-    // Warps
-    [[nodiscard]] std::vector<WarpRecord>   listWarps() const;
-    [[nodiscard]] std::optional<WarpRecord> getWarp(std::string_view name) const;
-    void                                    upsertWarp(WarpRecord record);
-    bool                                    deleteWarp(std::string_view name);
+    [[nodiscard]] std::vector<WaypointRecord>   listServerWaypoints() const;
+    [[nodiscard]] std::optional<WaypointRecord> getServerWaypoint(std::string_view name) const;
+    WaypointUpsertResult                        upsertServerWaypoint(
+        std::string_view name,
+        Location         location,
+        std::string_view createdBy,
+        int64_t          updatedAt = 0
+    );
 
-    // Spawn
-    [[nodiscard]] std::optional<Location> getSpawn() const;
-    void                                  setSpawn(Location location);
+    std::optional<WaypointRecord> updateWaypointLocationById(int64_t id, Location location, int64_t updatedAt = 0);
+    WaypointRenameResult          renameWaypointById(int64_t id, std::string_view newName, int64_t updatedAt = 0);
+    std::optional<WaypointRecord> deleteWaypointById(int64_t id);
 
-    // Nicks (preloaded for 4.3)
+    // Spawn (#1 reserved Server waypoint)
+    [[nodiscard]] std::optional<WaypointRecord> getSpawnWaypoint() const;
+    void setSpawnWaypoint(Location location, std::string_view createdBy, int64_t updatedAt = 0);
+
+    // Nicks
     [[nodiscard]] std::optional<std::string> getNick(std::string_view xuid) const;
     void                                     upsertNick(std::string_view xuid, std::string_view nick);
     bool                                     deleteNick(std::string_view xuid);
 
-    // Back (preloaded for 4.2)
+    // Back
     [[nodiscard]] std::optional<BackRecord> getBack(std::string_view xuid) const;
     void                                    upsertBack(BackRecord record);
     bool                                    deleteBack(std::string_view xuid);
 
-    // Safe teleport rollbacks (preloaded for 4.2)
+    // Safe teleport rollbacks
     [[nodiscard]] std::optional<RollbackRecord> getRollback(std::string_view xuid) const;
     ll::Expected<>                              upsertRollbackSync(RollbackRecord record);
     void                                        deleteRollback(std::string_view xuid);
@@ -95,13 +133,15 @@ public:
     [[nodiscard]] static int64_t nowUnixSeconds();
 
 private:
-    mutable std::shared_mutex                                                    mMutex;
-    std::unordered_map<std::string, std::unordered_map<std::string, HomeRecord>> mHomes;
-    std::unordered_map<std::string, WarpRecord>                                  mWarps;
-    std::optional<Location>                                                      mSpawn;
-    std::unordered_map<std::string, NickRecord>                                  mNicks;
-    std::unordered_map<std::string, BackRecord>                                  mBack;
-    std::unordered_map<std::string, RollbackRecord>                              mRollbacks;
+    mutable std::shared_mutex                                               mMutex;
+    std::unordered_map<int64_t, WaypointRecord>                             mById;
+    std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> mPersonalNameToId;
+    std::unordered_map<std::string, int64_t>                                mServerNameToId;
+    int64_t                                                                 mNextServerWaypointId = kFirstServerWaypointId;
+    int64_t                                                                 mNextPlayerWaypointId = kFirstPlayerWaypointId;
+    std::unordered_map<std::string, NickRecord>                             mNicks;
+    std::unordered_map<std::string, BackRecord>                             mBack;
+    std::unordered_map<std::string, RollbackRecord>                         mRollbacks;
 };
 
 } // namespace sks::essentials

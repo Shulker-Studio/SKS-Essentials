@@ -64,11 +64,6 @@ struct ToggleConfig {
     bool enabled = true;
 };
 
-struct HealConfig {
-    bool enabled  = true;
-    int  cooldown = 0;
-};
-
 struct EssentialsConfig {
     int                  version = 1;
     TeleportGlobalConfig teleport;
@@ -79,10 +74,6 @@ struct EssentialsConfig {
     TpCmdConfig          back;
     RtpConfig            rtp;
     NickConfig           nick;
-    ToggleConfig         hat;
-    HealConfig           heal;
-    HealConfig           feed;
-    ToggleConfig         trash;
     ToggleConfig         suicide;
 };
 

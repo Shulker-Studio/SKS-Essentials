@@ -149,6 +149,24 @@ TpaManager::TpaManager(
   mRankBridge(rankBridge),
   mTeleportEngine(teleportEngine) {}
 
+std::vector<IncomingTpaInfo> TpaManager::listIncomingRequests(std::string_view targetXuid) const {
+    std::vector<IncomingTpaInfo> out;
+    auto const                   now = SteadyClock::now();
+    for (auto it = mPending.rbegin(); it != mPending.rend(); ++it) {
+        if (now >= it->expiresAt || it->targetXuid != targetXuid) {
+            continue;
+        }
+        auto const remMs = std::chrono::duration_cast<std::chrono::milliseconds>(it->expiresAt - now).count();
+        out.push_back(IncomingTpaInfo{
+            .id               = it->id,
+            .kind             = it->kind,
+            .senderName       = it->senderName,
+            .remainingSeconds = static_cast<int>((remMs + 999) / 1000),
+        });
+    }
+    return out;
+}
+
 void TpaManager::clear() {
     mPending.clear();
     mLastRequestAt.clear();
