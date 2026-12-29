@@ -112,6 +112,7 @@
     "essentials.rtp.dim_not_allowed": "§c[SKS-Essentials] 当前维度不允许使用随机传送。",
     "essentials.rtp.invalid_range": "§c[SKS-Essentials] 随机传送距离范围配置无效。",
     "essentials.rtp.searching": "§e[SKS-Essentials] 正在加载目标区块并寻找安全落脚点，请稍候...",
+    "essentials.rtp.waiting_chunk": "§e等待区块加载... ({0}/{1})",
     "essentials.rtp.no_safe_pos": "§c[SKS-Essentials] 多次尝试后未找到安全落脚点，已返回原处。",
     "essentials.nick.cmd.desc": "查看、设置或重置聊天昵称（set/reset）",
     "essentials.nick.none": "§7[SKS-Essentials] 你当前未设置自定义昵称。",

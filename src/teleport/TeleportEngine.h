@@ -68,7 +68,7 @@ struct SafeTeleportRequest {
     bool                                              cancelOnMove    = true;
     bool                                              cancelOnDamage  = true;
     int                                               maxAttempts     = 1;
-    int                                               maxPollCount    = 16;
+    int                                               maxPollCount    = 64;
     std::function<std::optional<std::pair<int, int>>()> sampleNextXZ;
     std::function<void(TeleportOutcome, int)>         onFinish;
     std::function<void()>                             onHoverStart;
@@ -135,7 +135,6 @@ private:
         int32_t                                             targetDimId     = 0;
         int                                                 hoverX          = 0;
         int                                                 hoverZ          = 0;
-        float                                               hoverY          = 336.0f;
         Location                                            sourcePos{};
         Vec3                                                startPos{};
         int32_t                                             startDimId      = 0;
@@ -145,7 +144,7 @@ private:
         int                                                 cooldownSeconds = 0;
         int                                                 attemptsLeft    = 0;
         int                                                 pollCount       = 0;
-        int                                                 maxPollCount    = 16;
+        int                                                 maxPollCount    = 64;
         SteadyClock::time_point                             warmupDeadline{};
         SteadyClock::time_point                             hoverDeadline{};
         SafePhase                                           phase = SafePhase::Warmup;
@@ -172,8 +171,7 @@ private:
         int              hoverX,
         int              hoverZ,
         Player&          player,
-        Location&        outSourcePos,
-        float&           outHoverY
+        Location&        outSourcePos
     );
     void            setCooldown(std::string_view ownerXuid, std::string_view key, int seconds);
     void            grantFallGraceLocked(std::string_view xuid);

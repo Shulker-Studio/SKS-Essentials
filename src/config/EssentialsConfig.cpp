@@ -21,8 +21,8 @@ constexpr int    kDefaultTpaExpire     = 60;
 constexpr int    kDefaultTpaRateLimit  = 5;
 constexpr int    kDefaultRtpMinDist    = 500;
 constexpr int    kDefaultRtpMaxDist    = 5000;
-constexpr int    kDefaultRtpMaxTries   = 30;
-constexpr int    kDefaultRtpMaxPoll    = 16;
+constexpr int    kDefaultRtpMaxTries   = 3;
+constexpr int    kDefaultRtpMaxPoll    = 64;
 constexpr int    kDefaultNickMaxLen    = 16;
 constexpr int    kDefaultNickMaxBytes  = 64;
 

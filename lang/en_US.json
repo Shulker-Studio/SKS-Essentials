@@ -112,6 +112,7 @@
     "essentials.rtp.dim_not_allowed": "§c[SKS-Essentials] Random teleport is not allowed in this dimension.",
     "essentials.rtp.invalid_range": "§c[SKS-Essentials] Invalid RTP distance range configuration.",
     "essentials.rtp.searching": "§e[SKS-Essentials] Loading target chunk and searching for a safe spot...",
+    "essentials.rtp.waiting_chunk": "§eWaiting for chunk load... ({0}/{1})",
     "essentials.rtp.no_safe_pos": "§c[SKS-Essentials] Failed to find a safe spot after retries; returned to origin.",
     "essentials.nick.cmd.desc": "View, set, or reset chat nickname (set/reset)",
     "essentials.nick.none": "§7[SKS-Essentials] You do not have a custom nickname.",

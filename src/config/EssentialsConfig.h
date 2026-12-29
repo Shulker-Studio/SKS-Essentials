@@ -49,8 +49,8 @@ struct RtpConfig {
     int              warmup            = 3;
     int              minDistance       = 500;
     int              maxDistance       = 5000;
-    int              maxTries          = 30;
-    int              maxPollCount      = 16;
+    int              maxTries          = 3;
+    int              maxPollCount      = 64;
     std::vector<int> allowedDimensions = {0};
 };
 
