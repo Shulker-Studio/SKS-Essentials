@@ -66,7 +66,7 @@ std::string dimensionLabel(int32_t dimId, std::string_view locale) {
 
 std::string formatCoordButton(int64_t id, std::string const& name, Location const& loc, std::string_view locale) {
     return fmt::format(
-        "[#{}] {}\n§7{} ({}, {}, {})",
+        "[ID:{}] {}\n§7{} ({}, {}, {})",
         id,
         name,
         dimensionLabel(loc.dimId, locale),

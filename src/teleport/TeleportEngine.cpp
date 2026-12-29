@@ -1,6 +1,7 @@
 #include "teleport/TeleportEngine.h"
 
 #include "config/EssentialsConfig.h"
+#include "mod/SksEssentials.h"
 #include "sks/essentials/PreTeleportEvent.h"
 #include "storage/EssentialsRepository.h"
 
@@ -26,7 +27,6 @@
 #include "mc/world/level/ChunkPos.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
-#include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/ChunkState.h"
 #include "mc/world/level/chunk/ChunkTerrainDataState.h"
@@ -34,9 +34,9 @@
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionType.h"
 #include "mc/world/level/material/Material.h"
-#include "mc/world/phys/AABB.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <unordered_set>
 #include <utility>
@@ -46,9 +46,12 @@ namespace sks::essentials {
 
 namespace {
 
-constexpr float  kHoverY          = 3389.0f;
-constexpr auto   kFallGraceDur    = std::chrono::milliseconds{1500}; // 30 ticks
-constexpr int    kNetherMaxFloorY = 120;                             // headY <= 122
+constexpr float kHoverHeightMargin = 16.0f;
+constexpr float kHoverDropLimit    = 4.0f;
+constexpr float kHoverHorizLimitSq = 4.0f; // 2 blocks squared
+constexpr auto  kMaxTotalHoverDur  = std::chrono::seconds{20};
+constexpr auto  kFallGraceDur      = std::chrono::milliseconds{1500}; // 30 ticks
+constexpr int   kNetherMaxFloorY   = 120;                             // headY <= 122
 
 bool isFiniteLocation(Location const& loc) {
     return std::isfinite(loc.x) && std::isfinite(loc.y) && std::isfinite(loc.z) && std::isfinite(loc.yaw)
@@ -86,33 +89,166 @@ bool isBlockedHoverItem(std::string_view typeName) {
 }
 
 bool isPassableSafe(BlockSource const& region, BlockPos const& pos) {
+    if (!region.getLiquidBlock(pos).isAir()) {
+        return false;
+    }
     Block const& block = region.getBlock(pos);
-    if (!region.getLiquidBlock(pos).isAir() || block.getMaterial().mLiquid) {
-        return false;
-    }
-    if (isHazardBlock(block.getTypeName())) {
-        return false;
-    }
     if (block.isAir()) {
         return true;
     }
-    AABB const col = block.getBlockType().getCollisionShape(block, region, pos, std::nullopt);
-    return col.max.x <= col.min.x || col.max.y <= col.min.y || col.max.z <= col.min.z;
+    return !region.isSolidBlockingBlock(pos) && !block.getMaterial().mBlocksMotion && !block.getMaterial().mLiquid
+        && !isHazardBlock(block.getTypeName());
 }
 
 bool isSolidSafeFloor(BlockSource const& region, BlockPos const& pos) {
     Block const& block = region.getBlock(pos);
-    if (block.isAir() || block.getMaterial().mLiquid || !region.getLiquidBlock(pos).isAir()) {
-        return false;
+    return region.isSolidBlockingBlock(pos) && !block.isAir() && !block.getMaterial().mLiquid
+        && region.getLiquidBlock(pos).isAir() && !isHazardBlock(block.getTypeName());
+}
+
+float computeHoverY(Dimension& dim) {
+    return static_cast<float>(dim.getBlockSourceFromMainChunkSource().getMaxHeight()) + kHoverHeightMargin;
+}
+
+void triggerChunkLoad(Dimension& dim, int x, int z) {
+    if (!dim.mChunkSource) {
+        return;
     }
-    if (!block.getMaterial().mBlocksMotion) {
-        return false;
+    static_cast<void>(dim.mChunkSource->getOrLoadChunk(
+        ChunkPos{BlockPos{x, 0, z}},
+        ChunkSource::LoadMode::Deferred,
+        true
+    ));
+}
+
+std::optional<Location> findSafeInChunk(
+    BlockSource const& region,
+    int32_t            dimId,
+    int                centerX,
+    int                centerZ,
+    float              yaw,
+    float              pitch
+) {
+    constexpr std::array<std::pair<int, int>, 9> kOffsets{{
+        {0, 0},
+        {4, 0},
+        {-4, 0},
+        {0, 4},
+        {0, -4},
+        {4, 4},
+        {-4, 4},
+        {4, -4},
+        {-4, -4},
+    }};
+
+    ChunkPos const cp{BlockPos{centerX, 0, centerZ}};
+    int const      minX   = cp.x * 16;
+    int const      minZ   = cp.z * 16;
+    int const      localX = centerX - minX;
+    int const      localZ = centerZ - minZ;
+
+    for (auto const [ox, oz] : kOffsets) {
+        int const x = minX + ((localX + ox) & 15);
+        int const z = minZ + ((localZ + oz) & 15);
+        if (auto loc = TeleportEngine::findSafeY(region, dimId, x, z, yaw, pitch); loc.has_value()) {
+            return loc;
+        }
     }
-    if (isHazardBlock(block.getTypeName())) {
-        return false;
+    return std::nullopt;
+}
+
+void logSafeTeleportDiagnostic(
+    bool             finalFailure,
+    std::string_view reasonTag,
+    int32_t          dimId,
+    int              x,
+    int              z,
+    int              pollCount,
+    int              maxPollCount,
+    int              attemptsLeft,
+    Level*           level
+) {
+    auto& logger = SksEssentials::getInstance().getSelf().getLogger();
+
+    bool        hasAvail     = false;
+    bool        hasBsChunk   = false;
+    int         loadState    = -1;
+    int         terrainState = -1;
+    std::string topBlock     = "<none>";
+    int         topY         = 0;
+    bool        topSolid     = false;
+
+    if (level != nullptr) {
+        auto dim = level->getOrCreateDimension(DimensionType{dimId}).lock();
+        if (dim && dim->mChunkSource) {
+            ChunkPos const cp{BlockPos{x, 0, z}};
+            auto const     avail    = dim->mChunkSource->getAvailableChunk(cp);
+            auto const     existing = avail ? avail : dim->mChunkSource->getExistingChunk(cp);
+            hasAvail                = (avail != nullptr);
+            if (existing) {
+                loadState    = static_cast<int>(existing->mLoadState->load());
+                terrainState = static_cast<int>(existing->mTerrainDataState);
+            }
+            auto const& region = dim->getBlockSourceFromMainChunkSource();
+            hasBsChunk         = (region.getChunk(cp) != nullptr);
+            if (hasBsChunk) {
+                int const minY = static_cast<int>(region.getMinHeight());
+                int const maxY =
+                    (dimId == 1) ? std::min(kNetherMaxFloorY + 2, static_cast<int>(region.getMaxHeight()) - 1)
+                                 : (static_cast<int>(region.getMaxHeight()) - 1);
+                for (int y = maxY; y >= minY; --y) {
+                    BlockPos const pos{x, y, z};
+                    Block const&   b = region.getBlock(pos);
+                    if (!b.isAir()) {
+                        topBlock = b.getTypeName();
+                        topY     = y;
+                        topSolid = region.isSolidBlockingBlock(pos);
+                        break;
+                    }
+                }
+            }
+        }
     }
-    AABB const col = block.getBlockType().getCollisionShape(block, region, pos, std::nullopt);
-    return (col.max.x - col.min.x) >= 0.5f && (col.max.z - col.min.z) >= 0.5f && (col.max.y - col.min.y) >= 0.45f;
+
+    if (finalFailure) {
+        logger.warn(
+            "SafeTeleport {} at dim={} ({}, {}), poll={}/{}, attemptsLeft={}, chunk(avail={}, bs={}, loadState={}, "
+            "terrainState={}), topBlock={}@{}(solid={})",
+            reasonTag,
+            dimId,
+            x,
+            z,
+            pollCount,
+            maxPollCount,
+            attemptsLeft,
+            hasAvail,
+            hasBsChunk,
+            loadState,
+            terrainState,
+            topBlock,
+            topY,
+            topSolid
+        );
+    } else {
+        logger.debug(
+            "SafeTeleport retry ({}) at dim={} ({}, {}), poll={}/{}, attemptsLeft={}, chunk(avail={}, bs={}, "
+            "loadState={}, terrainState={}), topBlock={}@{}(solid={})",
+            reasonTag,
+            dimId,
+            x,
+            z,
+            pollCount,
+            maxPollCount,
+            attemptsLeft,
+            hasAvail,
+            hasBsChunk,
+            loadState,
+            terrainState,
+            topBlock,
+            topY,
+            topSolid
+        );
+    }
 }
 
 void removeListenerSafe(ll::event::ListenerPtr& listener) {
@@ -488,8 +624,18 @@ bool TeleportEngine::enterHoverUnlocked(
     int              hoverX,
     int              hoverZ,
     Player&          player,
-    Location&        outSourcePos
+    Location&        outSourcePos,
+    float&           outHoverY
 ) {
+    auto level = ll::service::getLevel();
+    if (!level) {
+        return false;
+    }
+    auto dim = level->getOrCreateDimension(DimensionType{targetDimId}).lock();
+    if (!dim || !dim->mChunkSource) {
+        return false;
+    }
+
     Location const sourcePos = captureLocation(player);
     auto const     res       = mRepository.upsertRollbackSync(
         RollbackRecord{
@@ -502,14 +648,17 @@ bool TeleportEngine::enterHoverUnlocked(
         return false;
     }
 
-    outSourcePos = sourcePos;
+    float const hoverY = computeHoverY(*dim);
+    outSourcePos       = sourcePos;
+    outHoverY          = hoverY;
     player.stopRiding(true, false, false, true);
     zeroPlayerMotion(player);
     player.teleport(
-        Vec3{static_cast<float>(hoverX) + 0.5f, kHoverY, static_cast<float>(hoverZ) + 0.5f},
+        Vec3{static_cast<float>(hoverX) + 0.5f, hoverY, static_cast<float>(hoverZ) + 0.5f},
         DimensionType{targetDimId},
         Vec2{sourcePos.pitch, sourcePos.yaw}
     );
+    triggerChunkLoad(*dim, hoverX, hoverZ);
     return true;
 }
 
@@ -664,7 +813,8 @@ bool TeleportEngine::startSafeTeleport(SafeTeleportRequest req) {
 
     if (immediateHover) {
         Location freshSourcePos{};
-        if (!enterHoverUnlocked(taskXuid, targetDimId, initialX, initialZ, *player, freshSourcePos)) {
+        float    freshHoverY = 0.0f;
+        if (!enterHoverUnlocked(taskXuid, targetDimId, initialX, initialZ, *player, freshSourcePos, freshHoverY)) {
             std::function<void(TeleportOutcome, int)> finishCb;
             {
                 std::lock_guard lock{mMutex};
@@ -682,9 +832,11 @@ bool TeleportEngine::startSafeTeleport(SafeTeleportRequest req) {
         {
             std::lock_guard lock{mMutex};
             if (auto it = mSafeTasks.find(taskXuid); it != mSafeTasks.end() && it->second.taskId == assignedTaskId) {
-                it->second.sourcePos = freshSourcePos;
-                it->second.pollCount = 0;
-                hoverNotify          = it->second.onHoverStart;
+                it->second.sourcePos     = freshSourcePos;
+                it->second.hoverY        = freshHoverY;
+                it->second.pollCount     = 0;
+                it->second.hoverDeadline = SteadyClock::now() + kMaxTotalHoverDur;
+                hoverNotify              = it->second.onHoverStart;
             }
         }
         if (hoverNotify) {
@@ -786,6 +938,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
         int32_t                                             targetDimId     = 0;
         int                                                 hoverX          = 0;
         int                                                 hoverZ          = 0;
+        float                                               hoverY          = 336.0f;
         Location                                            sourcePos{};
         Vec3                                                startPos{};
         int32_t                                             startDimId      = 0;
@@ -795,8 +948,9 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
         int                                                 cooldownSeconds = 0;
         int                                                 attemptsLeft    = 0;
         int                                                 pollCount       = 0;
-        int                                                 maxPollCount    = 64;
+        int                                                 maxPollCount    = 16;
         SteadyClock::time_point                             warmupDeadline{};
+        SteadyClock::time_point                             hoverDeadline{};
         SafePhase                                           phase = SafePhase::Warmup;
         std::function<std::optional<std::pair<int, int>>()> sampleNextXZ;
     };
@@ -813,13 +967,36 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
         return cb;
     };
 
-    auto retryOrRollback = [engine](TaskSnapshot const& snap, Player& player, TeleportOutcome failOutcome) {
-        if (snap.attemptsLeft > 0 && snap.sampleNextXZ) {
+    auto retryOrRollback = [engine](TaskSnapshot const& snap, Player& player, TeleportOutcome failOutcome, Level* level) {
+        bool const totalTimedOut = (SteadyClock::now() >= snap.hoverDeadline);
+        std::string_view const reasonTag = (failOutcome == TeleportOutcome::Timeout || totalTimedOut) ? "Timeout"
+                                                                                                      : "NoSafePos";
+
+        if (!totalTimedOut && snap.attemptsLeft > 0 && snap.sampleNextXZ) {
+            logSafeTeleportDiagnostic(
+                false,
+                reasonTag,
+                snap.targetDimId,
+                snap.hoverX,
+                snap.hoverZ,
+                snap.pollCount,
+                snap.maxPollCount,
+                snap.attemptsLeft,
+                level
+            );
             std::optional<std::pair<int, int>> next;
             try {
                 next = snap.sampleNextXZ();
             } catch (...) {}
             if (next.has_value()) {
+                std::shared_ptr<Dimension> dim;
+                float                      nextHoverY = snap.hoverY;
+                if (level != nullptr) {
+                    dim = level->getOrCreateDimension(DimensionType{snap.targetDimId}).lock();
+                    if (dim) {
+                        nextHoverY = computeHoverY(*dim);
+                    }
+                }
                 bool updated = false;
                 {
                     std::lock_guard lock{engine->mMutex};
@@ -828,6 +1005,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                         it->second.attemptsLeft = snap.attemptsLeft - 1;
                         it->second.hoverX       = next->first;
                         it->second.hoverZ       = next->second;
+                        it->second.hoverY       = nextHoverY;
                         it->second.pollCount    = 0;
                         it->second.phase        = SafePhase::Hovering;
                         updated                 = true;
@@ -838,18 +1016,34 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                     player.teleport(
                         Vec3{
                             static_cast<float>(next->first) + 0.5f,
-                            kHoverY,
+                            nextHoverY,
                             static_cast<float>(next->second) + 0.5f,
                         },
                         DimensionType{snap.targetDimId},
                         Vec2{snap.sourcePos.pitch, snap.sourcePos.yaw}
                     );
+                    if (dim) {
+                        triggerChunkLoad(*dim, next->first, next->second);
+                    }
                 }
                 return;
             }
         }
 
-        // Exhausted all candidates -> single rollback to sourcePos (no cooldown charged).
+        TeleportOutcome const finalOutcome = totalTimedOut ? TeleportOutcome::Timeout : failOutcome;
+        logSafeTeleportDiagnostic(
+            true,
+            totalTimedOut ? "TotalTimeout" : reasonTag,
+            snap.targetDimId,
+            snap.hoverX,
+            snap.hoverZ,
+            snap.pollCount,
+            snap.maxPollCount,
+            snap.attemptsLeft,
+            level
+        );
+
+        // Exhausted all candidates or exceeded total hover deadline -> single rollback to sourcePos.
         std::optional<std::function<void(TeleportOutcome, int)>> finishCb;
         {
             std::lock_guard lock{engine->mMutex};
@@ -870,7 +1064,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
         );
         engine->mRepository.deleteRollback(snap.playerXuid);
         if (finishCb.has_value()) {
-            invokeFinish(*finishCb, failOutcome);
+            invokeFinish(*finishCb, finalOutcome);
         }
     };
 
@@ -927,6 +1121,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                                  .targetDimId       = t.targetDimId,
                                  .hoverX            = t.hoverX,
                                  .hoverZ            = t.hoverZ,
+                                 .hoverY            = t.hoverY,
                                  .sourcePos         = t.sourcePos,
                                  .startPos          = t.startPos,
                                  .startDimId        = t.startDimId,
@@ -938,6 +1133,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                                  .pollCount         = t.pollCount,
                                  .maxPollCount      = t.maxPollCount,
                                  .warmupDeadline    = t.warmupDeadline,
+                                 .hoverDeadline     = t.hoverDeadline,
                                  .phase             = t.phase,
                                  .sampleNextXZ      = t.sampleNextXZ,
                     };
@@ -1002,13 +1198,15 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                     }
 
                     Location freshSourcePos{};
+                    float    freshHoverY = 0.0f;
                     if (!engine->enterHoverUnlocked(
                             xuid,
                             snap.targetDimId,
                             snap.hoverX,
                             snap.hoverZ,
                             *player,
-                            freshSourcePos
+                            freshSourcePos,
+                            freshHoverY
                         )) {
                         if (auto cb = eraseTaskAndTakeFinish(xuid, snap.taskId); cb.has_value()) {
                             invokeFinish(*cb, TeleportOutcome::Aborted);
@@ -1021,9 +1219,11 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                         std::lock_guard lock{engine->mMutex};
                         auto            it = engine->mSafeTasks.find(xuid);
                         if (it != engine->mSafeTasks.end() && it->second.taskId == snap.taskId) {
-                            it->second.sourcePos = freshSourcePos;
-                            it->second.pollCount = 0;
-                            hoverNotify          = it->second.onHoverStart;
+                            it->second.sourcePos     = freshSourcePos;
+                            it->second.hoverY        = freshHoverY;
+                            it->second.pollCount     = 0;
+                            it->second.hoverDeadline = SteadyClock::now() + kMaxTotalHoverDur;
+                            hoverNotify              = it->second.onHoverStart;
                         }
                     }
                     if (hoverNotify) {
@@ -1036,30 +1236,36 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
             }
 
             if (snap.phase == SafePhase::Hovering) {
+                if (now >= snap.hoverDeadline) {
+                    retryOrRollback(snap, *player, TeleportOutcome::Timeout, level.as_ptr());
+                    continue;
+                }
                 if (doPin) {
                     zeroPlayerMotion(*player);
-                    player->teleport(
-                        Vec3{
-                            static_cast<float>(snap.hoverX) + 0.5f,
-                            kHoverY,
-                            static_cast<float>(snap.hoverZ) + 0.5f,
-                        },
-                        DimensionType{snap.targetDimId},
-                        Vec2{snap.sourcePos.pitch, snap.sourcePos.yaw}
-                    );
+                    auto const   curDim  = static_cast<int32_t>(player->getDimensionId());
+                    Vec3 const   feetPos = player->getFeetPos();
+                    float const  targetX = static_cast<float>(snap.hoverX) + 0.5f;
+                    float const  targetZ = static_cast<float>(snap.hoverZ) + 0.5f;
+                    float const  dx      = feetPos.x - targetX;
+                    float const  dz      = feetPos.z - targetZ;
+                    if (curDim != snap.targetDimId || feetPos.y < snap.hoverY - kHoverDropLimit
+                        || (dx * dx + dz * dz) > kHoverHorizLimitSq) {
+                        player->teleport(
+                            Vec3{targetX, snap.hoverY, targetZ},
+                            DimensionType{snap.targetDimId},
+                            Vec2{snap.sourcePos.pitch, snap.sourcePos.yaw}
+                        );
+                    }
                 }
                 if (doPoll) {
                     bool chunkReady = false;
                     if (level) {
                         auto dim = level->getOrCreateDimension(DimensionType{snap.targetDimId}).lock();
                         if (dim && dim->mChunkSource) {
-                            auto chunk = dim->mChunkSource->getOrLoadChunk(
-                                ChunkPos{BlockPos{snap.hoverX, 0, snap.hoverZ}},
-                                ChunkSource::LoadMode::None,
-                                true
-                            );
-                            if (chunk != nullptr && chunk->mLoadState->load() == ChunkState::Loaded
-                                && chunk->mTerrainDataState == ChunkTerrainDataState::Ready) {
+                            ChunkPos const cp{BlockPos{snap.hoverX, 0, snap.hoverZ}};
+                            auto const     avail = dim->mChunkSource->getAvailableChunk(cp);
+                            auto const*    bsChk = dim->getBlockSourceFromMainChunkSource().getChunk(cp);
+                            if (avail != nullptr && bsChk != nullptr) {
                                 chunkReady = true;
                             }
                         }
@@ -1074,7 +1280,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                             it->second.phase     = SafePhase::ReadyDelay;
                         }
                     } else if (nextPollCount >= snap.maxPollCount) {
-                        retryOrRollback(snap, *player, TeleportOutcome::Timeout);
+                        retryOrRollback(snap, *player, TeleportOutcome::Timeout, level.as_ptr());
                     } else {
                         std::lock_guard lock{engine->mMutex};
                         auto            it = engine->mSafeTasks.find(xuid);
@@ -1086,12 +1292,12 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                 continue;
             }
 
-            // SafePhase::ReadyDelay (>= 1 tick after chunk reached Loaded/Ready)
+            // SafePhase::ReadyDelay (>= 1 tick after chunk reached ready)
             std::optional<Location> safeLoc;
             if (level) {
                 auto dim = level->getOrCreateDimension(DimensionType{snap.targetDimId}).lock();
                 if (dim) {
-                    safeLoc = findSafeY(
+                    safeLoc = findSafeInChunk(
                         dim->getBlockSourceFromMainChunkSource(),
                         snap.targetDimId,
                         snap.hoverX,
@@ -1102,7 +1308,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                 }
             }
             if (safeLoc.has_value()) {
-                // Publish PreTeleportEvent with saved sourcePos (never y = 3389).
+                // Publish PreTeleportEvent with saved sourcePos (never hoverY).
                 try {
                     PreTeleportEvent ev{xuid, snap.sourcePos, *safeLoc, snap.reason};
                     ll::event::EventBus::getInstance().publish(ev);
@@ -1139,7 +1345,7 @@ ll::coro::CoroTask<void> TeleportEngine::runSafeTaskLoop(TeleportEngine* engine,
                 continue;
             }
 
-            retryOrRollback(snap, *player, TeleportOutcome::NoSafePos);
+            retryOrRollback(snap, *player, TeleportOutcome::NoSafePos, level.as_ptr());
         }
     }
 

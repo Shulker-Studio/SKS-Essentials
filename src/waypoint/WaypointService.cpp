@@ -8,7 +8,6 @@
 
 #include "fmt/format.h"
 
-#include <charconv>
 #include <cmath>
 #include <string>
 
@@ -136,39 +135,25 @@ void sendTeleportOutcomeMessage(
     }
 }
 
-std::optional<WaypointRecord> resolvePersonalTarget(
-    EssentialsRepository const& repository,
-    std::string_view            xuid,
-    ParsedWaypointTarget const& parsed
-) {
-    if (parsed.kind == TargetParseKind::Id) {
-        auto rec = repository.getWaypointById(parsed.id);
-        if (!rec.has_value() || rec->scope != WaypointScope::Personal || rec->ownerId != xuid) {
-            return std::nullopt;
+std::optional<WaypointRecord>
+resolvePersonalByIdOrName(EssentialsRepository const& repository, std::string_view xuid, int32_t id) {
+    if (id > 0) {
+        auto rec = repository.getWaypointById(static_cast<int64_t>(id));
+        if (rec.has_value() && rec->scope == WaypointScope::Personal && rec->ownerId == xuid) {
+            return rec;
         }
-        return rec;
     }
-    if (parsed.kind == TargetParseKind::Name) {
-        return repository.getPersonalWaypoint(xuid, parsed.name);
-    }
-    return std::nullopt;
+    return repository.getPersonalWaypoint(xuid, std::to_string(id));
 }
 
-std::optional<WaypointRecord> resolveServerTarget(
-    EssentialsRepository const& repository,
-    ParsedWaypointTarget const& parsed
-) {
-    if (parsed.kind == TargetParseKind::Id) {
-        auto rec = repository.getWaypointById(parsed.id);
-        if (!rec.has_value() || rec->scope != WaypointScope::Server) {
-            return std::nullopt;
+std::optional<WaypointRecord> resolveServerByIdOrName(EssentialsRepository const& repository, int32_t id) {
+    if (id > 0) {
+        auto rec = repository.getWaypointById(static_cast<int64_t>(id));
+        if (rec.has_value() && rec->scope == WaypointScope::Server) {
+            return rec;
         }
-        return rec;
     }
-    if (parsed.kind == TargetParseKind::Name) {
-        return repository.getServerWaypoint(parsed.name);
-    }
-    return std::nullopt;
+    return repository.getServerWaypoint(std::to_string(id));
 }
 
 } // namespace
@@ -185,7 +170,7 @@ WaypointService::WaypointService(
   mTeleportEngine(teleportEngine) {}
 
 bool WaypointService::validateName(std::string_view name) {
-    if (name.empty() || name.size() > kMaxNameBytes || name.front() == '#') {
+    if (name.empty() || name.size() > kMaxNameBytes) {
         return false;
     }
 
@@ -211,50 +196,72 @@ bool WaypointService::validateName(std::string_view name) {
     return codepoints > 0;
 }
 
-ParsedWaypointTarget WaypointService::parseTarget(std::string_view target) {
-    if (target.empty()) {
-        return ParsedWaypointTarget{.kind = TargetParseKind::InvalidIdFormat};
-    }
-    if (target.front() != '#') {
-        return ParsedWaypointTarget{.kind = TargetParseKind::Name, .id = 0, .name = target};
-    }
-
-    auto const digits = target.substr(1);
-    if (digits.empty() || digits.front() == '0') {
-        return ParsedWaypointTarget{.kind = TargetParseKind::InvalidIdFormat};
-    }
-    for (char const c : digits) {
-        if (c < '0' || c > '9') {
-            return ParsedWaypointTarget{.kind = TargetParseKind::InvalidIdFormat};
-        }
-    }
-
-    int64_t    id       = 0;
-    auto const [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), id);
-    if (ec != std::errc{} || ptr != digits.data() + digits.size() || id <= 0) {
-        return ParsedWaypointTarget{.kind = TargetParseKind::InvalidIdFormat};
-    }
-    return ParsedWaypointTarget{.kind = TargetParseKind::Id, .id = id, .name = {}};
-}
-
 std::string WaypointService::formatWaypointTag(int64_t id, std::string_view name) {
-    return fmt::format("[#{}] {}", id, name);
+    return fmt::format("[ID:{}] {}", id, name);
 }
 
 std::vector<WaypointRecord> WaypointService::listHomes(std::string_view xuid) const {
     return mRepository.listPersonalWaypoints(xuid);
 }
 
-std::optional<WaypointRecord> WaypointService::getHome(std::string_view xuid, std::string_view target) const {
-    auto const parsed = parseTarget(target);
-    return resolvePersonalTarget(mRepository, xuid, parsed);
+std::optional<WaypointRecord> WaypointService::getHome(std::string_view xuid, std::string_view name) const {
+    return mRepository.getPersonalWaypoint(xuid, name);
 }
 
 int WaypointService::getHomeCount(std::string_view xuid) const { return mRepository.getPersonalWaypointCount(xuid); }
 
 int WaypointService::getHomeMax(std::string_view xuid) const { return mRankBridge.getHomeMax(xuid); }
 
-bool WaypointService::setHome(Player& player, std::string_view target) {
+bool WaypointService::setHome(Player& player, std::string_view name) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.home.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canSetHome(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+    if (player.isDead()) {
+        player.sendMessage(tr(mConfig, "essentials.common.player_dead", locale));
+        return false;
+    }
+    if (!validateName(name)) {
+        player.sendMessage(tr(mConfig, "essentials.common.invalid_name", locale));
+        return false;
+    }
+
+    auto const xuid   = player.getXuid();
+    bool const exists = mRepository.getPersonalWaypoint(xuid, name).has_value();
+    if (!exists) {
+        int const currentCount = mRepository.getPersonalWaypointCount(xuid);
+        int const maxHomes     = mRankBridge.getHomeMax(xuid);
+        if (currentCount >= maxHomes) {
+            player.sendMessage(fmt2(
+                tr(mConfig, "essentials.home.set.limit", locale),
+                std::to_string(currentCount),
+                std::to_string(maxHomes)
+            ));
+            return false;
+        }
+    }
+
+    Location const loc    = TeleportEngine::captureLocation(player);
+    auto const     res    = mRepository.upsertPersonalWaypoint(xuid, name, loc);
+    auto const     msgKey = res.updatedExisting ? "essentials.home.set.overwritten" : "essentials.home.set.success";
+    player.sendMessage(fmt5(
+        tr(mConfig, msgKey, locale),
+        formatWaypointTag(res.record.id, res.record.name),
+        dimensionLabel(mConfig, loc.dimId, locale),
+        std::to_string(static_cast<int>(std::lround(loc.x))),
+        std::to_string(static_cast<int>(std::lround(loc.y))),
+        std::to_string(static_cast<int>(std::lround(loc.z)))
+    ));
+    return true;
+}
+
+bool WaypointService::setHomeById(Player& player, int32_t id) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.home.enabled) {
@@ -270,70 +277,32 @@ bool WaypointService::setHome(Player& player, std::string_view target) {
         return false;
     }
 
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
-        return false;
-    }
-
-    auto const     xuid = player.getXuid();
-    Location const loc  = TeleportEngine::captureLocation(player);
-
-    if (parsed.kind == TargetParseKind::Id) {
-        auto existing = resolvePersonalTarget(mRepository, xuid, parsed);
-        if (!existing.has_value()) {
-            player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{target}));
-            return false;
-        }
-        auto updated = mRepository.updateWaypointLocationById(existing->id, loc);
-        if (!updated.has_value()) {
-            player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{target}));
-            return false;
-        }
-        player.sendMessage(fmt5(
-            tr(mConfig, "essentials.home.set.overwritten", locale),
-            formatWaypointTag(updated->id, updated->name),
-            dimensionLabel(mConfig, loc.dimId, locale),
-            std::to_string(static_cast<int>(std::lround(loc.x))),
-            std::to_string(static_cast<int>(std::lround(loc.y))),
-            std::to_string(static_cast<int>(std::lround(loc.z)))
-        ));
-        return true;
-    }
-
-    if (!validateName(parsed.name)) {
-        player.sendMessage(tr(mConfig, "essentials.common.invalid_name", locale));
-        return false;
-    }
-
-    bool const exists = mRepository.getPersonalWaypoint(xuid, parsed.name).has_value();
-    if (!exists) {
-        int const currentCount = mRepository.getPersonalWaypointCount(xuid);
-        int const maxHomes     = mRankBridge.getHomeMax(xuid);
-        if (currentCount >= maxHomes) {
-            player.sendMessage(fmt2(
-                tr(mConfig, "essentials.home.set.limit", locale),
-                std::to_string(currentCount),
-                std::to_string(maxHomes)
+    auto const xuid = player.getXuid();
+    if (id > 0) {
+        auto existing = mRepository.getWaypointById(static_cast<int64_t>(id));
+        if (existing.has_value() && existing->scope == WaypointScope::Personal && existing->ownerId == xuid) {
+            Location const loc     = TeleportEngine::captureLocation(player);
+            auto const     updated = mRepository.updateWaypointLocationById(existing->id, loc);
+            if (!updated.has_value()) {
+                player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::to_string(id)));
+                return false;
+            }
+            player.sendMessage(fmt5(
+                tr(mConfig, "essentials.home.set.overwritten", locale),
+                formatWaypointTag(updated->id, updated->name),
+                dimensionLabel(mConfig, loc.dimId, locale),
+                std::to_string(static_cast<int>(std::lround(loc.x))),
+                std::to_string(static_cast<int>(std::lround(loc.y))),
+                std::to_string(static_cast<int>(std::lround(loc.z)))
             ));
-            return false;
+            return true;
         }
     }
 
-    auto const res    = mRepository.upsertPersonalWaypoint(xuid, parsed.name, loc);
-    auto const msgKey = res.updatedExisting ? "essentials.home.set.overwritten" : "essentials.home.set.success";
-    player.sendMessage(fmt5(
-        tr(mConfig, msgKey, locale),
-        formatWaypointTag(res.record.id, res.record.name),
-        dimensionLabel(mConfig, loc.dimId, locale),
-        std::to_string(static_cast<int>(std::lround(loc.x))),
-        std::to_string(static_cast<int>(std::lround(loc.y))),
-        std::to_string(static_cast<int>(std::lround(loc.z)))
-    ));
-    return true;
+    return setHome(player, std::to_string(id));
 }
 
-bool WaypointService::renameHome(Player& player, std::string_view target, std::string_view newName) {
+bool WaypointService::renameHome(Player& player, std::string_view name, std::string_view newName) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.home.enabled) {
@@ -349,15 +318,9 @@ bool WaypointService::renameHome(Player& player, std::string_view target, std::s
         return false;
     }
 
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
-        return false;
-    }
-
-    auto const existing = resolvePersonalTarget(mRepository, player.getXuid(), parsed);
+    auto const existing = mRepository.getPersonalWaypoint(player.getXuid(), name);
     if (!existing.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{name}));
         return false;
     }
 
@@ -367,7 +330,7 @@ bool WaypointService::renameHome(Player& player, std::string_view target, std::s
         return false;
     }
     if (res.status != WaypointRenameStatus::Ok) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{name}));
         return false;
     }
 
@@ -380,7 +343,49 @@ bool WaypointService::renameHome(Player& player, std::string_view target, std::s
     return true;
 }
 
-bool WaypointService::deleteHome(Player& player, std::string_view target) {
+bool WaypointService::renameHomeById(Player& player, int32_t id, std::string_view newName) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.home.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canSetHome(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+    if (!validateName(newName)) {
+        player.sendMessage(tr(mConfig, "essentials.common.invalid_name", locale));
+        return false;
+    }
+
+    auto const idStr    = std::to_string(id);
+    auto const existing = resolvePersonalByIdOrName(mRepository, player.getXuid(), id);
+    if (!existing.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), idStr));
+        return false;
+    }
+
+    auto const res = mRepository.renameWaypointById(existing->id, newName);
+    if (res.status == WaypointRenameStatus::DuplicateName) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.rename.duplicate", locale), std::string{newName}));
+        return false;
+    }
+    if (res.status != WaypointRenameStatus::Ok) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), idStr));
+        return false;
+    }
+
+    player.sendMessage(fmt3(
+        tr(mConfig, "essentials.home.rename.success", locale),
+        std::to_string(res.record.id),
+        res.oldName,
+        res.record.name
+    ));
+    return true;
+}
+
+bool WaypointService::deleteHome(Player& player, std::string_view name) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.home.enabled) {
@@ -392,21 +397,15 @@ bool WaypointService::deleteHome(Player& player, std::string_view target) {
         return false;
     }
 
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
-        return false;
-    }
-
-    auto const existing = resolvePersonalTarget(mRepository, player.getXuid(), parsed);
+    auto const existing = mRepository.getPersonalWaypoint(player.getXuid(), name);
     if (!existing.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{name}));
         return false;
     }
 
     auto const removed = mRepository.deleteWaypointById(existing->id);
     if (!removed.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{name}));
         return false;
     }
     player.sendMessage(
@@ -415,7 +414,37 @@ bool WaypointService::deleteHome(Player& player, std::string_view target) {
     return true;
 }
 
-bool WaypointService::teleportHome(Player& player, std::string_view target) {
+bool WaypointService::deleteHomeById(Player& player, int32_t id) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.home.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canDeleteHome(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+
+    auto const idStr    = std::to_string(id);
+    auto const existing = resolvePersonalByIdOrName(mRepository, player.getXuid(), id);
+    if (!existing.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), idStr));
+        return false;
+    }
+
+    auto const removed = mRepository.deleteWaypointById(existing->id);
+    if (!removed.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), idStr));
+        return false;
+    }
+    player.sendMessage(
+        fmt1(tr(mConfig, "essentials.home.del.success", locale), formatWaypointTag(removed->id, removed->name))
+    );
+    return true;
+}
+
+bool WaypointService::teleportHome(Player& player, std::string_view name) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.home.enabled) {
@@ -427,16 +456,30 @@ bool WaypointService::teleportHome(Player& player, std::string_view target) {
         return false;
     }
 
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
+    auto const rec = mRepository.getPersonalWaypoint(player.getXuid(), name);
+    if (!rec.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{name}));
         return false;
     }
 
-    auto const xuid = player.getXuid();
-    auto const rec  = resolvePersonalTarget(mRepository, xuid, parsed);
+    return teleportHomeById(player, rec->id);
+}
+
+bool WaypointService::teleportHomeByIdOrName(Player& player, int32_t id) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.home.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canUseHome(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+
+    auto const rec = resolvePersonalByIdOrName(mRepository, player.getXuid(), id);
     if (!rec.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), std::to_string(id)));
         return false;
     }
 
@@ -458,7 +501,7 @@ bool WaypointService::teleportHomeById(Player& player, int64_t id) {
     auto const xuid = player.getXuid();
     auto const rec  = mRepository.getWaypointById(id);
     if (!rec.has_value() || rec->scope != WaypointScope::Personal || rec->ownerId != xuid) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), "#" + std::to_string(id)));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.home.not_found", locale), "ID:" + std::to_string(id)));
         return false;
     }
 
@@ -490,12 +533,11 @@ bool WaypointService::teleportHomeById(Player& player, int64_t id) {
 
 std::vector<WaypointRecord> WaypointService::listWarps() const { return mRepository.listServerWaypoints(); }
 
-std::optional<WaypointRecord> WaypointService::getWarp(std::string_view target) const {
-    auto const parsed = parseTarget(target);
-    return resolveServerTarget(mRepository, parsed);
+std::optional<WaypointRecord> WaypointService::getWarp(std::string_view name) const {
+    return mRepository.getServerWaypoint(name);
 }
 
-bool WaypointService::setWarp(Player& player, std::string_view target) {
+bool WaypointService::setWarp(Player& player, std::string_view name) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.warp.enabled) {
@@ -510,51 +552,18 @@ bool WaypointService::setWarp(Player& player, std::string_view target) {
         player.sendMessage(tr(mConfig, "essentials.common.player_dead", locale));
         return false;
     }
-
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
-        return false;
-    }
-
-    Location const loc = TeleportEngine::captureLocation(player);
-    if (parsed.kind == TargetParseKind::Id) {
-        if (parsed.id == EssentialsRepository::kSpawnWaypointId) {
-            player.sendMessage(tr(mConfig, "essentials.warp.spawn_use_setspawn", locale));
-            return false;
-        }
-        auto existing = resolveServerTarget(mRepository, parsed);
-        if (!existing.has_value()) {
-            player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{target}));
-            return false;
-        }
-        auto updated = mRepository.updateWaypointLocationById(existing->id, loc);
-        if (!updated.has_value()) {
-            player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{target}));
-            return false;
-        }
-        player.sendMessage(fmt5(
-            tr(mConfig, "essentials.warp.set.overwritten", locale),
-            formatWaypointTag(updated->id, updated->name),
-            dimensionLabel(mConfig, loc.dimId, locale),
-            std::to_string(static_cast<int>(std::lround(loc.x))),
-            std::to_string(static_cast<int>(std::lround(loc.y))),
-            std::to_string(static_cast<int>(std::lround(loc.z)))
-        ));
-        return true;
-    }
-
-    if (parsed.name == "spawn") {
+    if (name == "spawn") {
         player.sendMessage(tr(mConfig, "essentials.warp.spawn_use_setspawn", locale));
         return false;
     }
-    if (!validateName(parsed.name)) {
+    if (!validateName(name)) {
         player.sendMessage(tr(mConfig, "essentials.common.invalid_name", locale));
         return false;
     }
 
-    auto const res    = mRepository.upsertServerWaypoint(parsed.name, loc, player.getXuid());
-    auto const msgKey = res.updatedExisting ? "essentials.warp.set.overwritten" : "essentials.warp.set.success";
+    Location const loc    = TeleportEngine::captureLocation(player);
+    auto const     res    = mRepository.upsertServerWaypoint(name, loc, player.getXuid());
+    auto const     msgKey = res.updatedExisting ? "essentials.warp.set.overwritten" : "essentials.warp.set.success";
     player.sendMessage(fmt5(
         tr(mConfig, msgKey, locale),
         formatWaypointTag(res.record.id, res.record.name),
@@ -566,7 +575,51 @@ bool WaypointService::setWarp(Player& player, std::string_view target) {
     return true;
 }
 
-bool WaypointService::renameWarp(Player& player, std::string_view target, std::string_view newName) {
+bool WaypointService::setWarpById(Player& player, int32_t id) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.warp.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canSetWarp(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+    if (player.isDead()) {
+        player.sendMessage(tr(mConfig, "essentials.common.player_dead", locale));
+        return false;
+    }
+    if (id == EssentialsRepository::kSpawnWaypointId) {
+        player.sendMessage(tr(mConfig, "essentials.warp.spawn_use_setspawn", locale));
+        return false;
+    }
+
+    if (id > 0) {
+        auto existing = mRepository.getWaypointById(static_cast<int64_t>(id));
+        if (existing.has_value() && existing->scope == WaypointScope::Server) {
+            Location const loc     = TeleportEngine::captureLocation(player);
+            auto const     updated = mRepository.updateWaypointLocationById(existing->id, loc);
+            if (!updated.has_value()) {
+                player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::to_string(id)));
+                return false;
+            }
+            player.sendMessage(fmt5(
+                tr(mConfig, "essentials.warp.set.overwritten", locale),
+                formatWaypointTag(updated->id, updated->name),
+                dimensionLabel(mConfig, loc.dimId, locale),
+                std::to_string(static_cast<int>(std::lround(loc.x))),
+                std::to_string(static_cast<int>(std::lround(loc.y))),
+                std::to_string(static_cast<int>(std::lround(loc.z)))
+            ));
+            return true;
+        }
+    }
+
+    return setWarp(player, std::to_string(id));
+}
+
+bool WaypointService::renameWarp(Player& player, std::string_view name, std::string_view newName) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.warp.enabled) {
@@ -586,15 +639,9 @@ bool WaypointService::renameWarp(Player& player, std::string_view target, std::s
         return false;
     }
 
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
-        return false;
-    }
-
-    auto const existing = resolveServerTarget(mRepository, parsed);
+    auto const existing = mRepository.getServerWaypoint(name);
     if (!existing.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{name}));
         return false;
     }
     if (existing->id == EssentialsRepository::kSpawnWaypointId) {
@@ -608,7 +655,7 @@ bool WaypointService::renameWarp(Player& player, std::string_view target, std::s
         return false;
     }
     if (res.status != WaypointRenameStatus::Ok) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{name}));
         return false;
     }
 
@@ -621,7 +668,61 @@ bool WaypointService::renameWarp(Player& player, std::string_view target, std::s
     return true;
 }
 
-bool WaypointService::deleteWarp(Player& player, std::string_view target) {
+bool WaypointService::renameWarpById(Player& player, int32_t id, std::string_view newName) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.warp.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canSetWarp(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+    if (!validateName(newName)) {
+        player.sendMessage(tr(mConfig, "essentials.common.invalid_name", locale));
+        return false;
+    }
+    if (newName == "spawn") {
+        player.sendMessage(tr(mConfig, "essentials.warp.spawn_reserved", locale));
+        return false;
+    }
+    if (id == EssentialsRepository::kSpawnWaypointId) {
+        player.sendMessage(tr(mConfig, "essentials.warp.spawn_cannot_rename", locale));
+        return false;
+    }
+
+    auto const idStr    = std::to_string(id);
+    auto const existing = resolveServerByIdOrName(mRepository, id);
+    if (!existing.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), idStr));
+        return false;
+    }
+    if (existing->id == EssentialsRepository::kSpawnWaypointId) {
+        player.sendMessage(tr(mConfig, "essentials.warp.spawn_cannot_rename", locale));
+        return false;
+    }
+
+    auto const res = mRepository.renameWaypointById(existing->id, newName);
+    if (res.status == WaypointRenameStatus::DuplicateName) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.rename.duplicate", locale), std::string{newName}));
+        return false;
+    }
+    if (res.status != WaypointRenameStatus::Ok) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), idStr));
+        return false;
+    }
+
+    player.sendMessage(fmt3(
+        tr(mConfig, "essentials.warp.rename.success", locale),
+        std::to_string(res.record.id),
+        res.oldName,
+        res.record.name
+    ));
+    return true;
+}
+
+bool WaypointService::deleteWarp(Player& player, std::string_view name) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.warp.enabled) {
@@ -633,15 +734,9 @@ bool WaypointService::deleteWarp(Player& player, std::string_view target) {
         return false;
     }
 
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
-        return false;
-    }
-
-    auto const existing = resolveServerTarget(mRepository, parsed);
+    auto const existing = mRepository.getServerWaypoint(name);
     if (!existing.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{name}));
         return false;
     }
     if (existing->id == EssentialsRepository::kSpawnWaypointId) {
@@ -651,7 +746,7 @@ bool WaypointService::deleteWarp(Player& player, std::string_view target) {
 
     auto const removed = mRepository.deleteWaypointById(existing->id);
     if (!removed.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{name}));
         return false;
     }
     player.sendMessage(
@@ -660,7 +755,45 @@ bool WaypointService::deleteWarp(Player& player, std::string_view target) {
     return true;
 }
 
-bool WaypointService::teleportWarp(Player& player, std::string_view target) {
+bool WaypointService::deleteWarpById(Player& player, int32_t id) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.warp.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canDeleteWarp(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+    if (id == EssentialsRepository::kSpawnWaypointId) {
+        player.sendMessage(tr(mConfig, "essentials.warp.spawn_cannot_delete", locale));
+        return false;
+    }
+
+    auto const idStr    = std::to_string(id);
+    auto const existing = resolveServerByIdOrName(mRepository, id);
+    if (!existing.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), idStr));
+        return false;
+    }
+    if (existing->id == EssentialsRepository::kSpawnWaypointId) {
+        player.sendMessage(tr(mConfig, "essentials.warp.spawn_cannot_delete", locale));
+        return false;
+    }
+
+    auto const removed = mRepository.deleteWaypointById(existing->id);
+    if (!removed.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), idStr));
+        return false;
+    }
+    player.sendMessage(
+        fmt1(tr(mConfig, "essentials.warp.del.success", locale), formatWaypointTag(removed->id, removed->name))
+    );
+    return true;
+}
+
+bool WaypointService::teleportWarp(Player& player, std::string_view name) {
     auto const locale = player.getLocaleCode();
     auto const cfg    = mConfig.get();
     if (!cfg.warp.enabled) {
@@ -672,15 +805,30 @@ bool WaypointService::teleportWarp(Player& player, std::string_view target) {
         return false;
     }
 
-    auto const parsed = parseTarget(target);
-    if (parsed.kind == TargetParseKind::InvalidIdFormat) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.waypoint.invalid_id", locale), std::string{target}));
+    auto const rec = mRepository.getServerWaypoint(name);
+    if (!rec.has_value()) {
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{name}));
         return false;
     }
 
-    auto const rec = resolveServerTarget(mRepository, parsed);
+    return teleportWarpById(player, rec->id);
+}
+
+bool WaypointService::teleportWarpByIdOrName(Player& player, int32_t id) {
+    auto const locale = player.getLocaleCode();
+    auto const cfg    = mConfig.get();
+    if (!cfg.warp.enabled) {
+        player.sendMessage(tr(mConfig, "essentials.common.feature_disabled", locale));
+        return false;
+    }
+    if (!mRankBridge.canUseWarp(player)) {
+        player.sendMessage(tr(mConfig, "essentials.common.no_permission", locale));
+        return false;
+    }
+
+    auto const rec = resolveServerByIdOrName(mRepository, id);
     if (!rec.has_value()) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::string{target}));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), std::to_string(id)));
         return false;
     }
 
@@ -701,7 +849,7 @@ bool WaypointService::teleportWarpById(Player& player, int64_t id) {
 
     auto const rec = mRepository.getWaypointById(id);
     if (!rec.has_value() || rec->scope != WaypointScope::Server) {
-        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), "#" + std::to_string(id)));
+        player.sendMessage(fmt1(tr(mConfig, "essentials.warp.not_found", locale), "ID:" + std::to_string(id)));
         return false;
     }
 

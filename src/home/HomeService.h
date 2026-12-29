@@ -20,14 +20,18 @@ public:
     [[nodiscard]] static bool validateName(std::string_view name);
 
     [[nodiscard]] std::vector<WaypointRecord>   listHomes(std::string_view xuid) const;
-    [[nodiscard]] std::optional<WaypointRecord> getHome(std::string_view xuid, std::string_view target) const;
+    [[nodiscard]] std::optional<WaypointRecord> getHome(std::string_view xuid, std::string_view name) const;
     [[nodiscard]] int                           getHomeCount(std::string_view xuid) const;
     [[nodiscard]] int                           getHomeMax(std::string_view xuid) const;
 
-    bool setHome(Player& player, std::string_view target);
-    bool renameHome(Player& player, std::string_view target, std::string_view newName);
-    bool deleteHome(Player& player, std::string_view target);
-    bool teleportHome(Player& player, std::string_view target);
+    bool setHome(Player& player, std::string_view name);
+    bool setHomeById(Player& player, int32_t id);
+    bool renameHome(Player& player, std::string_view name, std::string_view newName);
+    bool renameHomeById(Player& player, int32_t id, std::string_view newName);
+    bool deleteHome(Player& player, std::string_view name);
+    bool deleteHomeById(Player& player, int32_t id);
+    bool teleportHome(Player& player, std::string_view name);
+    bool teleportHomeByIdOrName(Player& player, int32_t id);
     bool teleportHomeById(Player& player, int64_t id);
 
 private:

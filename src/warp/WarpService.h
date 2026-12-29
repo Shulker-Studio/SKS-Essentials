@@ -19,11 +19,15 @@ public:
 
     // Warps
     [[nodiscard]] std::vector<WaypointRecord>   listWarps() const;
-    [[nodiscard]] std::optional<WaypointRecord> getWarp(std::string_view target) const;
-    bool                                        setWarp(Player& player, std::string_view target);
-    bool                                        renameWarp(Player& player, std::string_view target, std::string_view newName);
-    bool                                        deleteWarp(Player& player, std::string_view target);
-    bool                                        teleportWarp(Player& player, std::string_view target);
+    [[nodiscard]] std::optional<WaypointRecord> getWarp(std::string_view name) const;
+    bool                                        setWarp(Player& player, std::string_view name);
+    bool                                        setWarpById(Player& player, int32_t id);
+    bool                                        renameWarp(Player& player, std::string_view name, std::string_view newName);
+    bool                                        renameWarpById(Player& player, int32_t id, std::string_view newName);
+    bool                                        deleteWarp(Player& player, std::string_view name);
+    bool                                        deleteWarpById(Player& player, int32_t id);
+    bool                                        teleportWarp(Player& player, std::string_view name);
+    bool                                        teleportWarpByIdOrName(Player& player, int32_t id);
     bool                                        teleportWarpById(Player& player, int64_t id);
 
     // Spawn

@@ -33,17 +33,28 @@
 namespace sks::essentials {
 
 enum class HomeAction : int { go, del };
-struct HomeActionParam {
+struct HomeActionIdParam {
+    HomeAction action{};
+    int32_t    id = 0;
+};
+struct HomeActionNameParam {
     HomeAction  action{};
-    std::string target;
+    std::string name;
 };
 
-struct WaypointSetParam {
-    std::string target;
+struct WaypointSetIdParam {
+    int32_t id = 0;
+};
+struct WaypointSetNameParam {
+    std::string name;
 };
 
-struct WaypointRenameParam {
-    std::string target;
+struct WaypointRenameIdParam {
+    int32_t     id = 0;
+    std::string newName;
+};
+struct WaypointRenameNameParam {
+    std::string name;
     std::string newName;
 };
 
@@ -52,9 +63,13 @@ struct TargetPlayerParam {
 };
 
 enum class WarpAction : int { go, del };
-struct WarpActionParam {
+struct WarpActionIdParam {
+    WarpAction action{};
+    int32_t    id = 0;
+};
+struct WarpActionNameParam {
     WarpAction  action{};
-    std::string target;
+    std::string name;
 };
 
 enum class TpaSendAction : int { to, here };
@@ -205,8 +220,8 @@ void registerEssentialsCommands() {
         }
         openHomesForm(*player, false);
     });
-    homeCmd.overload<HomeActionParam>().required("action").required("target").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, HomeActionParam const& params) {
+    homeCmd.overload<HomeActionIdParam>().required("action").required("id").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, HomeActionIdParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
@@ -216,31 +231,70 @@ void registerEssentialsCommands() {
                 return;
             }
             if (params.action == HomeAction::go) {
-                static_cast<void>(homeSvc->teleportHome(*player, params.target));
+                static_cast<void>(homeSvc->teleportHomeByIdOrName(*player, params.id));
             } else {
-                static_cast<void>(homeSvc->deleteHome(*player, params.target));
+                static_cast<void>(homeSvc->deleteHomeById(*player, params.id));
             }
         }
     );
-    homeCmd.overload<WaypointSetParam>().text("set").required("target").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetParam const& params) {
+    homeCmd.overload<HomeActionNameParam>().required("action").required("name").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, HomeActionNameParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            auto homeSvc = SksEssentials::getInstance().homeService();
+            if (!homeSvc) {
+                return;
+            }
+            if (params.action == HomeAction::go) {
+                static_cast<void>(homeSvc->teleportHome(*player, params.name));
+            } else {
+                static_cast<void>(homeSvc->deleteHome(*player, params.name));
+            }
+        }
+    );
+    homeCmd.overload<WaypointSetIdParam>().text("set").required("id").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetIdParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
             if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
-                static_cast<void>(homeSvc->setHome(*player, params.target));
+                static_cast<void>(homeSvc->setHomeById(*player, params.id));
             }
         }
     );
-    homeCmd.overload<WaypointRenameParam>().text("set").required("target").required("newName").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameParam const& params) {
+    homeCmd.overload<WaypointSetNameParam>().text("set").required("name").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetNameParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
             if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
-                static_cast<void>(homeSvc->renameHome(*player, params.target, params.newName));
+                static_cast<void>(homeSvc->setHome(*player, params.name));
+            }
+        }
+    );
+    homeCmd.overload<WaypointRenameIdParam>().text("set").required("id").required("newName").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameIdParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
+                static_cast<void>(homeSvc->renameHomeById(*player, params.id, params.newName));
+            }
+        }
+    );
+    homeCmd.overload<WaypointRenameNameParam>().text("set").required("name").required("newName").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameNameParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto homeSvc = SksEssentials::getInstance().homeService(); homeSvc) {
+                static_cast<void>(homeSvc->renameHome(*player, params.name, params.newName));
             }
         }
     );
@@ -373,8 +427,8 @@ void registerEssentialsCommands() {
         }
         openWarpsForm(*player, false);
     });
-    warpCmd.overload<WarpActionParam>().required("action").required("target").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, WarpActionParam const& params) {
+    warpCmd.overload<WarpActionIdParam>().required("action").required("id").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WarpActionIdParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
@@ -384,31 +438,70 @@ void registerEssentialsCommands() {
                 return;
             }
             if (params.action == WarpAction::go) {
-                static_cast<void>(warpSvc->teleportWarp(*player, params.target));
+                static_cast<void>(warpSvc->teleportWarpByIdOrName(*player, params.id));
             } else {
-                static_cast<void>(warpSvc->deleteWarp(*player, params.target));
+                static_cast<void>(warpSvc->deleteWarpById(*player, params.id));
             }
         }
     );
-    warpCmd.overload<WaypointSetParam>().text("set").required("target").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetParam const& params) {
+    warpCmd.overload<WarpActionNameParam>().required("action").required("name").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WarpActionNameParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            auto warpSvc = SksEssentials::getInstance().warpService();
+            if (!warpSvc) {
+                return;
+            }
+            if (params.action == WarpAction::go) {
+                static_cast<void>(warpSvc->teleportWarp(*player, params.name));
+            } else {
+                static_cast<void>(warpSvc->deleteWarp(*player, params.name));
+            }
+        }
+    );
+    warpCmd.overload<WaypointSetIdParam>().text("set").required("id").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetIdParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
             if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
-                static_cast<void>(warpSvc->setWarp(*player, params.target));
+                static_cast<void>(warpSvc->setWarpById(*player, params.id));
             }
         }
     );
-    warpCmd.overload<WaypointRenameParam>().text("set").required("target").required("newName").execute(
-        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameParam const& params) {
+    warpCmd.overload<WaypointSetNameParam>().text("set").required("name").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointSetNameParam const& params) {
             auto* player = requirePlayer(origin, output);
             if (player == nullptr) {
                 return;
             }
             if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
-                static_cast<void>(warpSvc->renameWarp(*player, params.target, params.newName));
+                static_cast<void>(warpSvc->setWarp(*player, params.name));
+            }
+        }
+    );
+    warpCmd.overload<WaypointRenameIdParam>().text("set").required("id").required("newName").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameIdParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
+                static_cast<void>(warpSvc->renameWarpById(*player, params.id, params.newName));
+            }
+        }
+    );
+    warpCmd.overload<WaypointRenameNameParam>().text("set").required("name").required("newName").execute(
+        [](CommandOrigin const& origin, CommandOutput& output, WaypointRenameNameParam const& params) {
+            auto* player = requirePlayer(origin, output);
+            if (player == nullptr) {
+                return;
+            }
+            if (auto warpSvc = SksEssentials::getInstance().warpService(); warpSvc) {
+                static_cast<void>(warpSvc->renameWarp(*player, params.name, params.newName));
             }
         }
     );
